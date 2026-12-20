@@ -294,8 +294,7 @@ func TestHTTPProxy_RejectsOver16MiBBodyAndNoNewlineSSE(t *testing.T) {
 	}))
 	defer up.Close()
 
-	p, w, _, _ := newTestPipeline(t, firewall.ModeWarn, false)
-	defer w.Close()
+	p, w, _, path := newTestPipeline(t, firewall.ModeWarn, false)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -316,7 +315,7 @@ func TestHTTPProxy_RejectsOver16MiBBodyAndNoNewlineSSE(t *testing.T) {
 		t.Fatalf("expected 413 for >16MiB body, got %d", resp.StatusCode)
 	}
 
-	// 2. >16 MiB SSE stream with zero newlines -> bounded and rejected with 502.
+	// 2. >16 MiB SSE stream with zero newlines -> bounded, rejected with 502, AND recorded in cassette.
 	sseBig, err := http.Get(ps.BaseURL() + "/big-sse")
 	if err != nil {
 		t.Fatal(err)
@@ -324,6 +323,33 @@ func TestHTTPProxy_RejectsOver16MiBBodyAndNoNewlineSSE(t *testing.T) {
 	_ = sseBig.Body.Close()
 	if sseBig.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected 502 for >16MiB no-newline SSE, got %d", sseBig.StatusCode)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := cassette.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	var bigSSEReqID uint64
+	var recorded502 bool
+	_ = r.Iter(func(rec *cassette.Record) error {
+		if rec.Op == cassette.OpHTTPReq && strings.Contains(string(rec.Meta), `"/big-sse"`) {
+			bigSSEReqID = rec.EventID
+		}
+		if rec.Op == cassette.OpHTTPResp && rec.ParentID == bigSSEReqID && bigSSEReqID != 0 {
+			s := string(rec.Payload)
+			if strings.HasPrefix(s, "HTTP/1.1 502 Bad Gateway\r\n") && strings.Contains(s, "exceeds 16 MiB limit") {
+				recorded502 = true
+			}
+		}
+		return nil
+	})
+	if !recorded502 {
+		t.Fatalf("expected generated 502 HTTP_RESP for /big-sse to be recorded in cassette")
 	}
 }
 

@@ -184,7 +184,7 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	respBody, err := readBoundedBody(resp.Body, maxProxyBodyBytes)
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) {
-			writeJSONError(w, http.StatusBadGateway, "tapwall: upstream response exceeds 16 MiB limit", nil)
+			ps.writeAndRecordErrorResp(w, http.StatusBadGateway, reqRes.Info.EventID, respMeta, "tapwall: upstream response exceeds 16 MiB limit", nil)
 			return
 		}
 		http.Error(w, "tapwall: failed reading upstream response", http.StatusBadGateway)
@@ -207,6 +207,16 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Del("Content-Encoding")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
+}
+
+func (ps *ProxyServer) writeAndRecordErrorResp(w http.ResponseWriter, status int, reqEventID uint64, respMeta []byte, msg string, findings []firewall.Finding) {
+	errBody := marshalJSONError(msg, findings)
+	errHdr := http.Header{"Content-Type": []string{"application/json"}}
+	rawResp := formatRawResponse(status, errHdr, errBody)
+	_, _ = ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, nil)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(errBody)
 }
 
 func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, reqEventID uint64, respMeta []byte) {
@@ -239,7 +249,7 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 			rawReadBytes += len(line)
 			if rawReadBytes > maxProxyBodyBytes {
 				if !headersSent {
-					writeJSONError(w, http.StatusBadGateway, "tapwall: upstream SSE response exceeds 16 MiB limit", nil)
+					ps.writeAndRecordErrorResp(w, http.StatusBadGateway, reqEventID, respMeta, "tapwall: upstream SSE response exceeds 16 MiB limit", nil)
 				} else {
 					sseLimit := []byte("\nevent: tapwall_error\ndata: {\"error\":\"response exceeded 16 MiB limit\"}\n\n")
 					_, _ = w.Write(sseLimit)
