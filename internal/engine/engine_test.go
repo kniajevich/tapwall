@@ -35,6 +35,29 @@ func TestHelperProcess(t *testing.T) {
 			fmt.Fprintln(os.Stdout, strings.TrimSpace(string(b)))
 		}
 		os.Exit(0)
+	case "http_agent_changed":
+		base := os.Getenv("TAPWALL_PROXY_URL")
+		// Different body than recorded "one"/"two" -> must fail under default exact mode.
+		resp, err := http.Post(base+"/ask", "application/json", strings.NewReader(`{"q":"unexpected"}`))
+		if err != nil {
+			os.Exit(1)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotImplemented {
+			fmt.Fprintf(os.Stderr, "expected 501 miss, got %d\n", resp.StatusCode)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	case "http_agent_ts":
+		base := os.Getenv("TAPWALL_PROXY_URL")
+		resp, err := http.Post(base+"/ask", "application/json", strings.NewReader(`{"q":"one","ts":999999}`))
+		if err != nil {
+			os.Exit(1)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		fmt.Fprintf(os.Stdout, "%d:%s\n", resp.StatusCode, strings.TrimSpace(string(b)))
+		os.Exit(0)
 	case "stdio_a":
 		fmt.Fprintln(os.Stdout, `{"step":1}`)
 		fmt.Fprint(os.Stderr, "\x1b[2K\rspinner\r")
@@ -43,6 +66,11 @@ func TestHelperProcess(t *testing.T) {
 	case "stdio_b":
 		fmt.Fprintln(os.Stdout, `{"step":1}`)
 		fmt.Fprintln(os.Stdout, `{"step":2,"val":"beta"}`)
+		os.Exit(0)
+	case "stdio_inserted":
+		fmt.Fprintln(os.Stdout, `{"step":1}`)
+		fmt.Fprintln(os.Stdout, `{"step":"extra_inserted"}`)
+		fmt.Fprintln(os.Stdout, `{"step":2,"val":"alpha"}`)
 		os.Exit(0)
 	default:
 		os.Exit(2)
@@ -92,7 +120,7 @@ func TestE2E_RecordAndOfflineMockReplay(t *testing.T) {
 	// Shut down upstream completely before mock replay!
 	up.Close()
 
-	// 2. Offline mock replay: local agent code executes, HTTP served from cassette.
+	// 2. Offline mock replay (default exact): identical bodies succeed.
 	var mockOut bytes.Buffer
 	code, err = RunReplay(ctx, ReplayOptions{
 		CassettePath: cassettePath,
@@ -110,6 +138,38 @@ func TestE2E_RecordAndOfflineMockReplay(t *testing.T) {
 	if recOut.String() != mockOut.String() {
 		t.Fatalf("mock output diverged:\nrecord: %s\nmock:   %s", recOut.String(), mockOut.String())
 	}
+
+	// 3. Default exact mode MUST reject changed request body instead of silently falling back.
+	code, err = RunReplay(ctx, ReplayOptions{
+		CassettePath: cassettePath,
+		Mode:         ModeMock,
+		ListenAddr:   "127.0.0.1:0",
+		Args:         []string{exe, "-test.run=^TestHelperProcess$"},
+		Env:          []string{"GO_WANT_HELPER_PROCESS=1", "TAPWALL_E2E_MODE=http_agent_changed"},
+		Stdout:       io.Discard,
+		Stderr:       io.Discard,
+		WarnOut:      io.Discard,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("expected 501 miss under strict exact default, code=%d err=%v", code, err)
+	}
+
+	// 4. Normalized mode ignores volatile "ts" key while still rejecting unrelated "q".
+	var normOut bytes.Buffer
+	code, err = RunReplay(ctx, ReplayOptions{
+		CassettePath: cassettePath,
+		Mode:         ModeMock,
+		MockMatch:    MockMatchNormalized,
+		ListenAddr:   "127.0.0.1:0",
+		Args:         []string{exe, "-test.run=^TestHelperProcess$"},
+		Env:          []string{"GO_WANT_HELPER_PROCESS=1", "TAPWALL_E2E_MODE=http_agent_ts"},
+		Stdout:       &normOut,
+		Stderr:       io.Discard,
+		WarnOut:      io.Discard,
+	})
+	if err != nil || code != 0 || !strings.Contains(normOut.String(), `200:{"answer":"upstream-one"`) {
+		t.Fatalf("normalized mock match failed: code=%d err=%v out=%q", code, err, normOut.String())
+	}
 }
 
 func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
@@ -120,6 +180,7 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 	dir := t.TempDir()
 	pathA := filepath.Join(dir, "a.twc")
 	pathB := filepath.Join(dir, "b.twc")
+	pathIns := filepath.Join(dir, "ins.twc")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -147,6 +208,17 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 		t.Fatalf("record B failed: code=%d err=%v", code, err)
 	}
 
+	if code, err := RunRecord(ctx, RecordOptions{
+		OutputPath: pathIns,
+		FWMode:     firewall.ModeWarn,
+		Args:       []string{exe, "-test.run=^TestHelperProcess$"},
+		Env:        []string{"GO_WANT_HELPER_PROCESS=1", "TAPWALL_E2E_MODE=stdio_inserted"},
+		Stdout:     io.Discard,
+		Stderr:     io.Discard,
+	}); err != nil || code != 0 {
+		t.Fatalf("record Ins failed: code=%d err=%v", code, err)
+	}
+
 	// Strict replay reproduces exact stdout bytes.
 	var strictOut bytes.Buffer
 	if code, err := RunReplay(ctx, ReplayOptions{
@@ -167,7 +239,7 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 		t.Fatalf("self diff expected identical, got %+v err=%v", same, err)
 	}
 
-	// Diff A vs B ignores spinner noise (stdout vs stderr pipe flush order may place noise at seq 2..4).
+	// Diff A vs B ignores spinner noise and isolates step 2 change.
 	diffRes, err := RunDiff(pathA, pathB, DiffOptions{IgnoreNoise: true})
 	if err != nil {
 		t.Fatalf("RunDiff: %v", err)
@@ -179,6 +251,15 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 	if d.Kind != "changed" || d.SeqB != 2 || (d.SeqA < 2 || d.SeqA > 4) ||
 		!strings.Contains(d.PreviewA, "alpha") || !strings.Contains(d.PreviewB, "beta") {
 		t.Fatalf("unexpected diff step: %+v", d)
+	}
+
+	// LCS diff: inserting a step in the middle must produce ONLY 1 only_in_b (no cascade).
+	insDiff, err := RunDiff(pathA, pathIns, DiffOptions{IgnoreNoise: true})
+	if err != nil {
+		t.Fatalf("RunDiff insertion: %v", err)
+	}
+	if len(insDiff.Diffs) != 1 || insDiff.Diffs[0].Kind != "only_in_b" || !strings.Contains(insDiff.Diffs[0].PreviewB, "extra_inserted") {
+		t.Fatalf("expected single non-cascading only_in_b diff, got %+v", insDiff.Diffs)
 	}
 
 	// Inspect JSON output.

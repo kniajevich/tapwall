@@ -4,9 +4,9 @@
 
 Wrap any CLI process, stdin/stdout pipe, or local HTTP/JSONL API stream to:
 1. **Auto-detect** formats (`HTTP/1.x`, `JSONL`, `stdio` text, `raw binary` frames) without schema config.
-2. **Audit live** with 4 zero-config firewall rules (`FW_LOOP`, `FW_SECRET`, `FW_DRIFT`, `FW_DANGER`).
+2. **Audit live** with 4 zero-config heuristic rules (`FW_LOOP`, `FW_SECRET`, `FW_DRIFT`, `FW_DANGER`).
 3. **Record** into a crash-safe, single-file `.twc` cassette (CRC32C Castagnoli, O(1) seq seek, O(log N) time seek).
-4. **Replay** byte-exact (`strict`) or offline-mocked (`mock`) while your local code still executes live, and **diff** runs step-by-step.
+4. **Replay** byte-exact (`strict`) or offline-mocked (`mock`, strict exact matching by default) while your local code still executes live, and **diff** runs via LCS alignment.
 
 ---
 
@@ -39,12 +39,12 @@ make build
 ./bin/tapwall record -o run1.twc --listen 127.0.0.1:8787 --upstream https://api.openai.com \
   -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
 
-# Offline mock replay: local agent.py executes live, HTTP calls served from run1.twc
-./bin/tapwall replay --mode mock --listen 127.0.0.1:8787 run1.twc \
+# Offline mock replay: exact request match by default (--mock-match exact|normalized|method-path)
+./bin/tapwall replay --mode mock --mock-match exact --listen 127.0.0.1:8787 run1.twc \
   -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
 ```
 
-### 2. Pipe / Raw Binary Telemetry + Step Diff
+### 2. Pipe / Raw Binary Telemetry + LCS Step Diff
 ```bash
 cat frames_v1.bin | ./bin/tapwall record -o v1.twc
 cat frames_v2.bin | ./bin/tapwall record -o v2.twc
@@ -64,9 +64,18 @@ cat frames_v2.bin | ./bin/tapwall record -o v2.twc
 | Rule | Trigger | `warn` | `block` |
 |---|---|---|---|
 | `FW_LOOP` | `>=5` identical normalized calls in 10s (ignoring `ts`/`nonce`/`req_id`) or `>=3` error-retry cycles | Logs alert + `FW_ALERT` | HTTP `429` / terminates child |
-| `FW_SECRET` | API keys (`sk-...`, `AKIA...`, `ghp_...`, JWTs, PEMs) + Shannon entropy (`H > 4.5`) | Flags + masks if `--redact` | HTTP `403` / kills stream before egress |
+| `FW_SECRET` | API keys (`sk-...`, `AKIA...`, `ghp_...`, JWTs, PEMs) + Shannon entropy (`H > 4.5`) | Flags + masks if `--redact` | HTTP `403` / aborts SSE or pipe before egress |
 | `FW_DRIFT` | Payload `>10x` EMA (`>1MB`) or JSON key Jaccard similarity `<0.30` | Logs drift warning | HTTP `502` / halts stream |
 | `FW_DANGER` | `rm -rf /`, `mkfs`, `dd of=/dev/`, `DROP TABLE`, `curl ... \| sh`, `~/.ssh/` writes | Logs danger alert | Drops payload & halts |
+
+---
+
+## Security Model & Limitations
+
+- **Local dev/test guardrail:** `tapwall` uses deterministic heuristics and regex/entropy checks to catch accidental secret leaks, runaway loops, and schema drift during local development and CI replay. It is **not** an OS sandbox, chroot, or standalone perimeter security boundary.
+- **Loopback proxy by default:** Keep `--listen` bound to loopback (`127.0.0.1:8787`). Do **not** expose the proxy directly to untrusted networks without external authentication and TLS termination.
+- **HTTP body limit:** Proxy requests and responses are bounded at `16 MiB` (oversized payloads fail explicitly with `413` / `502` rather than truncating silently).
+- **No TLS MITM:** HTTP capture operates as a local HTTP reverse proxy (`BASE_URL` / `TAPWALL_PROXY_URL`) rather than installing a root CA certificate.
 
 ---
 

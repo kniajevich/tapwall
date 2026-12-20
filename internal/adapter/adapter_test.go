@@ -165,6 +165,14 @@ func TestHTTPProxy_RecordSSEAndBlockSecretAndLoop(t *testing.T) {
 			_, _ = w.Write([]byte("data: [DONE]\n\n"))
 			return
 		}
+		if r.URL.Path == "/sse-leak" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"delta\":\"safe\"}\n\n"))
+			_, _ = w.Write([]byte("data: {\"secret\":\"sk-live-1234567890abcdef123456\"}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
@@ -204,7 +212,21 @@ func TestHTTPProxy_RecordSSEAndBlockSecretAndLoop(t *testing.T) {
 		t.Fatalf("unexpected SSE response: status=%d body=%q", sseResp.StatusCode, sseBody)
 	}
 
-	// 3. Loop storm: 5 identical POSTs -> 5th blocked with 429 before upstream.
+	// 3. SSE chunk containing secret must be blocked BEFORE reaching client.
+	leakResp, err := http.Get(ps.BaseURL() + "/sse-leak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leakBody, _ := io.ReadAll(leakResp.Body)
+	_ = leakResp.Body.Close()
+	if strings.Contains(string(leakBody), "sk-live-") {
+		t.Fatalf("client received leaked secret over SSE: %q", leakBody)
+	}
+	if !strings.Contains(string(leakBody), "tapwall_error") {
+		t.Fatalf("expected tapwall_error termination event in SSE, got %q", leakBody)
+	}
+
+	// 4. Loop storm: 5 identical POSTs -> 5th blocked with 429 before upstream.
 	for i := 0; i < 5; i++ {
 		r2, err := http.Post(ps.BaseURL()+"/v1/tool", "application/json", strings.NewReader(`{"tool":"ping"}`))
 		if err != nil {
@@ -218,8 +240,8 @@ func TestHTTPProxy_RecordSSEAndBlockSecretAndLoop(t *testing.T) {
 			t.Fatalf("call 4 expected 429 FW_LOOP, got %d", r2.StatusCode)
 		}
 	}
-	if upstreamHits != 5 { // 1 SSE + 4 allowed POSTs
-		t.Fatalf("expected 5 upstream hits, got %d", upstreamHits)
+	if upstreamHits != 6 { // 1 SSE + 1 SSE-leak + 4 allowed POSTs
+		t.Fatalf("expected 6 upstream hits, got %d", upstreamHits)
 	}
 
 	if err := w.Close(); err != nil {
@@ -232,6 +254,34 @@ func TestHTTPProxy_RecordSSEAndBlockSecretAndLoop(t *testing.T) {
 	defer r.Close()
 	if r.Count() < 10 {
 		t.Fatalf("expected >=10 events in proxy cassette, got %d", r.Count())
+	}
+}
+
+func TestHTTPProxy_RejectsOver16MiBBodyWith413(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer up.Close()
+
+	p, w, _, _ := newTestPipeline(t, firewall.ModeWarn, false)
+	defer w.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ps, err := StartProxy(ctx, ProxyConfig{ListenAddr: "127.0.0.1:0", Upstream: up.URL}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close()
+
+	oversized := bytes.NewReader(bytes.Repeat([]byte("A"), maxProxyBodyBytes+64))
+	resp, err := http.Post(ps.BaseURL()+"/upload", "application/octet-stream", oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for >16MiB body, got %d", resp.StatusCode)
 	}
 }
 

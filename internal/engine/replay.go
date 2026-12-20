@@ -22,6 +22,8 @@ import (
 	"github.com/kniajevich/tapwall/internal/cassette"
 )
 
+const maxReplayBodyBytes = 16 * 1024 * 1024
+
 type ReplayMode uint8
 
 const (
@@ -58,12 +60,34 @@ func ParseMissPolicy(s string) (MissPolicy, error) {
 	}
 }
 
+type MockMatchPolicy uint8
+
+const (
+	MockMatchExact MockMatchPolicy = iota
+	MockMatchNormalized
+	MockMatchMethodPath
+)
+
+func ParseMockMatchPolicy(s string) (MockMatchPolicy, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "exact", "strict":
+		return MockMatchExact, nil
+	case "normalized":
+		return MockMatchNormalized, nil
+	case "method-path", "fuzzy":
+		return MockMatchMethodPath, nil
+	default:
+		return MockMatchExact, fmt.Errorf("invalid --mock-match policy %q (expected exact|normalized|method-path)", s)
+	}
+}
+
 type ReplayOptions struct {
 	CassettePath string
 	Mode         ReplayMode
 	ListenAddr   string
 	Upstream     string
 	OnMiss       MissPolicy
+	MockMatch    MockMatchPolicy
 	Speed        float64
 	Args         []string
 	Env          []string
@@ -136,12 +160,14 @@ type mockEntry struct {
 	path     string
 	query    string
 	reqHash  [32]byte
+	normHash [32]byte
 	rawResp  []byte
 	used     bool
 }
 
 type mockStore struct {
 	mu          sync.Mutex
+	matchPolicy MockMatchPolicy
 	entries     []*mockEntry
 	passthrough http.Handler
 	warnOut     io.Writer
@@ -162,11 +188,12 @@ func buildMockStore(r *cassette.Reader, opts ReplayOptions) (*mockStore, error) 
 			}
 			method, path, query, reqBody := parseRecordedHTTPReq(reqRec)
 			entries = append(entries, &mockEntry{
-				method:  method,
-				path:    path,
-				query:   query,
-				reqHash: sha256.Sum256(reqBody),
-				rawResp: rec.Payload,
+				method:   method,
+				path:     path,
+				query:    query,
+				reqHash:  sha256.Sum256(reqBody),
+				normHash: normalizedBodyHash(reqBody),
+				rawResp:  rec.Payload,
 			})
 		}
 		return nil
@@ -185,6 +212,7 @@ func buildMockStore(r *cassette.Reader, opts ReplayOptions) (*mockStore, error) 
 	}
 
 	return &mockStore{
+		matchPolicy: opts.MockMatch,
 		entries:     entries,
 		passthrough: pt,
 		warnOut:     opts.WarnOut,
@@ -227,19 +255,85 @@ func parseRecordedHTTPReq(rec *cassette.Record) (method, path, query string, bod
 	return method, path, query, body
 }
 
+var mockVolatileKeys = map[string]struct{}{
+	"ts":              {},
+	"timestamp":       {},
+	"time":            {},
+	"created_at":      {},
+	"nonce":           {},
+	"req_id":          {},
+	"request_id":      {},
+	"trace_id":        {},
+	"idempotency_key": {},
+}
+
+func normalizedBodyHash(body []byte) [32]byte {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && len(trimmed) <= 256*1024 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		var v any
+		if err := json.Unmarshal(trimmed, &v); err == nil {
+			stripMockVolatile(v, 0)
+			if canon, err := json.Marshal(v); err == nil {
+				return sha256.Sum256(canon)
+			}
+		}
+	}
+	return sha256.Sum256(trimmed)
+}
+
+func stripMockVolatile(v any, depth int) {
+	if depth > 5 || v == nil {
+		return
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		for k := range t {
+			if _, drop := mockVolatileKeys[strings.ToLower(k)]; drop {
+				delete(t, k)
+				continue
+			}
+			stripMockVolatile(t[k], depth+1)
+		}
+	case []any:
+		for _, item := range t {
+			stripMockVolatile(item, depth+1)
+		}
+	}
+}
+
 func (ms *mockStore) match(method, path, query string, body []byte) (*mockEntry, bool) {
 	hash := sha256.Sum256(body)
+	var normHash [32]byte
+	if ms.matchPolicy != MockMatchExact {
+		normHash = normalizedBodyHash(body)
+	}
+
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 
-	// 1. Exact match on method + path + query + body hash.
+	// 1. Exact match on method + path + query + raw body SHA-256.
 	for _, e := range ms.entries {
 		if !e.used && e.method == method && e.path == path && e.query == query && e.reqHash == hash {
 			e.used = true
 			return e, true
 		}
 	}
-	// 2. Fallback FIFO match on method + path (handles dynamic timestamps/nonces).
+	if ms.matchPolicy == MockMatchExact {
+		return nil, false
+	}
+
+	// 2. Normalized JSON body match (volatile timestamp/nonce keys stripped).
+	for _, e := range ms.entries {
+		if !e.used && e.method == method && e.path == path && e.query == query && e.normHash == normHash {
+			e.used = true
+			return e, true
+		}
+	}
+	if ms.matchPolicy == MockMatchNormalized {
+		return nil, false
+	}
+
+	// 3. Explicit opt-in fallback FIFO match on method + path.
 	for _, e := range ms.entries {
 		if !e.used && e.method == method && e.path == path {
 			e.used = true
@@ -250,12 +344,16 @@ func (ms *mockStore) match(method, path, query string, body []byte) (*mockEntry,
 }
 
 func (ms *mockStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	reqBody, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+	reqBody, err := io.ReadAll(io.LimitReader(r.Body, maxReplayBodyBytes+1))
 	if err != nil {
 		http.Error(w, "tapwall replay: failed reading request body", http.StatusBadRequest)
 		return
 	}
 	_ = r.Body.Close()
+	if len(reqBody) > maxReplayBodyBytes {
+		http.Error(w, "tapwall replay: request body exceeds 16 MiB limit", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	entry, ok := ms.match(r.Method, r.URL.Path, r.URL.RawQuery, reqBody)
 	if !ok {

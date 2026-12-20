@@ -19,7 +19,7 @@ import (
 	"github.com/kniajevich/tapwall/internal/firewall"
 )
 
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 func Run(args []string) int {
 	if len(args) == 0 {
@@ -122,6 +122,7 @@ func cmdReplay(ctx context.Context, args []string) int {
 	listen := fs.String("listen", "", "HTTP mock server listen address")
 	upstream := fs.String("upstream", "", "fallback upstream URL when --on-miss=passthrough")
 	onMissStr := fs.String("on-miss", "fail", "mock miss policy: fail|passthrough")
+	mockMatchStr := fs.String("mock-match", "exact", "mock request matching: exact|normalized|method-path")
 	speed := fs.Float64("speed", 0, "strict replay time multiplier (0 = instant, 1.0 = real-time)")
 
 	if err := fs.Parse(flagArgs); err != nil {
@@ -154,6 +155,11 @@ func cmdReplay(ctx context.Context, args []string) int {
 		fmt.Fprintf(os.Stderr, "tapwall replay: %v\n", err)
 		return 2
 	}
+	mockMatch, err := engine.ParseMockMatchPolicy(*mockMatchStr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "tapwall replay: %v\n", err)
+		return 2
+	}
 
 	code, err := engine.RunReplay(ctx, engine.ReplayOptions{
 		CassettePath: cassettePath,
@@ -161,6 +167,7 @@ func cmdReplay(ctx context.Context, args []string) int {
 		ListenAddr:   *listen,
 		Upstream:     *upstream,
 		OnMiss:       onMiss,
+		MockMatch:    mockMatch,
 		Speed:        *speed,
 		Args:         cmdArgs,
 		Stdin:        os.Stdin,

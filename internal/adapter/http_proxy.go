@@ -22,6 +22,8 @@ import (
 
 const maxProxyBodyBytes = 16 * 1024 * 1024
 
+var errBodyTooLarge = errors.New("body exceeds 16 MiB limit")
+
 type ProxyConfig struct {
 	ListenAddr string
 	Upstream   string
@@ -38,6 +40,11 @@ type ProxyServer struct {
 func StartProxy(ctx context.Context, cfg ProxyConfig, p *Pipeline) (*ProxyServer, error) {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8787"
+	}
+	if host, _, err := net.SplitHostPort(cfg.ListenAddr); err == nil && host != "" && !strings.EqualFold(host, "localhost") {
+		if ip := net.ParseIP(host); (ip == nil || !ip.IsLoopback()) && p != nil && p.WarnOut != nil {
+			_, _ = fmt.Fprintf(p.WarnOut, "[tapwall:WARN] proxy bound to non-loopback address %q; do not expose without external auth/TLS\n", cfg.ListenAddr)
+		}
 	}
 	u, err := url.Parse(cfg.Upstream)
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -89,9 +96,24 @@ func (ps *ProxyServer) Close() error {
 	return ps.srv.Shutdown(shutCtx)
 }
 
-func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	reqBody, err := io.ReadAll(io.LimitReader(r.Body, maxProxyBodyBytes))
+func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, errBodyTooLarge
+	}
+	return b, nil
+}
+
+func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	reqBody, err := readBoundedBody(r.Body, maxProxyBodyBytes)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "tapwall: request body exceeds 16 MiB limit", nil)
+			return
+		}
 		http.Error(w, "tapwall: failed reading request body", http.StatusBadRequest)
 		return
 	}
@@ -159,8 +181,12 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyBodyBytes))
+	respBody, err := readBoundedBody(resp.Body, maxProxyBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSONError(w, http.StatusBadGateway, "tapwall: upstream response exceeds 16 MiB limit", nil)
+			return
+		}
 		http.Error(w, "tapwall: failed reading upstream response", http.StatusBadGateway)
 		return
 	}
@@ -184,29 +210,101 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, reqEventID uint64, respMeta []byte) {
-	copyProxyHeaders(w.Header(), resp.Header)
-	w.Header().Del("Content-Length")
-	w.WriteHeader(resp.StatusCode)
 	fl, _ := w.(http.Flusher)
+	headersSent := false
+	sendHeaders := func() {
+		if headersSent {
+			return
+		}
+		copyProxyHeaders(w.Header(), resp.Header)
+		w.Header().Del("Content-Length")
+		w.Header().Del("Content-Encoding")
+		w.WriteHeader(resp.StatusCode)
+		headersSent = true
+	}
 
 	var buf bytes.Buffer
+	var blockedDec *firewall.Decision
+	var warnFindings []firewall.Finding
+	var warnFlags uint32
 	br := bufio.NewReader(resp.Body)
+
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
+			if buf.Len()+len(line) > maxProxyBodyBytes {
+				if !headersSent {
+					writeJSONError(w, http.StatusBadGateway, "tapwall: upstream SSE response exceeds 16 MiB limit", nil)
+				} else {
+					_, _ = w.Write([]byte("\nevent: tapwall_error\ndata: {\"error\":\"response exceeded 16 MiB limit\"}\n\n"))
+					if fl != nil {
+						fl.Flush()
+					}
+				}
+				return
+			}
+
+			casLine := line
+			if ps.pipeline != nil && ps.pipeline.Firewall != nil {
+				dec := ps.pipeline.Firewall.EvaluateStateless(firewall.EventContext{
+					Source:  cassette.SourceHTTPUpstream,
+					Op:      cassette.OpHTTPResp,
+					Meta:    respMeta,
+					Payload: line,
+				})
+				if dec.Redacted != nil {
+					casLine = dec.Redacted
+				}
+				if dec.Action == firewall.ActionBlock {
+					blockedDec = &dec
+					if dec.Redacted != nil {
+						buf.Write(casLine)
+					}
+					break
+				}
+				if dec.Action == firewall.ActionWarn && len(dec.Findings) > 0 {
+					warnFindings = append(warnFindings, dec.Findings...)
+					warnFlags |= dec.Flags
+				}
+			}
+
+			sendHeaders()
 			_, _ = w.Write(line)
 			if fl != nil {
 				fl.Flush()
 			}
-			if buf.Len()+len(line) <= maxProxyBodyBytes {
-				buf.Write(line)
-			}
+			buf.Write(casLine)
 		}
 		if err != nil {
 			break
 		}
 	}
+
 	rawResp := formatRawResponse(resp.StatusCode, resp.Header, buf.Bytes())
+	if blockedDec != nil {
+		_, _ = ps.pipeline.RecordDecision(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, *blockedDec)
+		if !headersSent {
+			writeJSONError(w, http.StatusBadGateway, "upstream SSE response blocked by tapwall firewall", blockedDec.Findings)
+		} else {
+			_, _ = w.Write([]byte("event: tapwall_error\ndata: {\"error\":\"blocked by tapwall firewall\"}\n\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		return
+	}
+
+	if !headersSent {
+		sendHeaders()
+	}
+	if len(warnFindings) > 0 {
+		_, _ = ps.pipeline.RecordDecision(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, firewall.Decision{
+			Action:   firewall.ActionWarn,
+			Flags:    warnFlags,
+			Findings: warnFindings,
+		})
+		return
+	}
 	_, _ = ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, nil)
 }
 

@@ -56,6 +56,19 @@ func (p *Pipeline) ProcessFrame(source, op uint16, explicitParent uint64, format
 		})
 	}
 
+	return p.recordWithDecision(source, op, parentID, isNoise, format, meta, payload, dec)
+}
+
+// RecordDecision writes an already-evaluated event and emits its firewall alerts.
+func (p *Pipeline) RecordDecision(source, op uint16, explicitParent uint64, format detector.Format, meta, payload []byte, dec firewall.Decision) (ProcessResult, error) {
+	parentID := uint64(0)
+	if p.Causality != nil {
+		parentID = p.Causality.AssignParent(source, op, explicitParent, false, meta, payload)
+	}
+	return p.recordWithDecision(source, op, parentID, false, format, meta, payload, dec)
+}
+
+func (p *Pipeline) recordWithDecision(source, op uint16, parentID uint64, isNoise bool, format detector.Format, meta, payload []byte, dec firewall.Decision) (ProcessResult, error) {
 	flags := (format.AdapterID() << cassette.AdapterShift) | dec.Flags
 	if isNoise {
 		flags |= cassette.FlagNoise

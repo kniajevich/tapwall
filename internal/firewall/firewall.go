@@ -77,10 +77,10 @@ type Config struct {
 }
 
 type Engine struct {
-	mu     sync.Mutex
-	cfg    Config
-	loop   loopGuard
-	drift  driftGuard
+	mu    sync.Mutex
+	cfg   Config
+	loop  loopGuard
+	drift driftGuard
 }
 
 func NewEngine(cfg Config) *Engine {
@@ -92,6 +92,38 @@ func NewEngine(cfg Config) *Engine {
 
 func (e *Engine) Mode() Mode {
 	return e.cfg.Mode
+}
+
+// EvaluateStateless runs only stateless content checks (FW_SECRET, FW_DANGER)
+// without mutating loop/drift sliding state. Safe for per-chunk SSE inspection.
+func (e *Engine) EvaluateStateless(ctx EventContext) Decision {
+	if e.cfg.Mode == ModeOff || ctx.IsNoise {
+		return Decision{Action: ActionAllow}
+	}
+	var d Decision
+	if sf, redacted := evalSecrets(ctx.Payload, e.cfg.Redact); len(sf) > 0 {
+		d.Findings = append(d.Findings, sf...)
+		d.Flags |= cassette.FlagSecretFound
+		if redacted != nil {
+			d.Redacted = redacted
+			d.Flags |= cassette.FlagRedacted
+		}
+	}
+	if dangerFindings := evalDanger(ctx.Source, ctx.Op, ctx.Payload); len(dangerFindings) > 0 {
+		d.Findings = append(d.Findings, dangerFindings...)
+	}
+	if len(d.Findings) == 0 {
+		d.Action = ActionAllow
+		return d
+	}
+	if e.cfg.Mode == ModeBlock {
+		d.Action = ActionBlock
+		d.Flags |= cassette.FlagFWBlock
+	} else {
+		d.Action = ActionWarn
+		d.Flags |= cassette.FlagFWWarn
+	}
+	return d
 }
 
 func (e *Engine) Evaluate(ctx EventContext) Decision {
