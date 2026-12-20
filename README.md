@@ -1,19 +1,18 @@
 # tapwall
 
-**Adaptive zero-config replay firewall** — a single static binary with **no Docker, no databases, no mandatory SDKs, and zero external Go dependencies**.
+**Adaptive zero-config LLM spend-cap & replay firewall** — a single static binary with **no Docker, no databases, no mandatory SDKs, and zero external Go dependencies**.
 
-Wrap any CLI process, **MCP (`stdio` JSON-RPC) server**, pipe, or local HTTP/JSONL API stream to:
-1. **Auto-detect** formats (`HTTP/1.x`, `JSONL`, `stdio` text, `raw binary` frames) without schema config.
+Wrap any AI agent, **MCP (`stdio` JSON-RPC) server**, CLI process, or HTTP/JSONL API stream to:
+1. **Hard-cap LLM spend (`--cap 5.00`)**: exact integer token metering for 2026 OpenAI, Anthropic, Gemini & DeepSeek models, `402` pre-flight cutoff, and **mid-stream SSE abort** before your API bill blows up.
 2. **Audit live** with 4 zero-config heuristic rules (`FW_LOOP`, `FW_SECRET`, `FW_DRIFT`, `FW_DANGER`).
 3. **Record** into a crash-safe, single-file `.twc` cassette (CRC32C Castagnoli, O(1) seq seek, O(log N) time seek).
-4. **Replay** byte-exact (`strict`) or offline-mocked (`mock` for both HTTP APIs and **MCP/JSON-RPC stdio servers**) while your local code still executes live, and **diff** runs via linear-space Hirschberg LCS alignment.
+4. **Replay** byte-exact (`strict`) or offline-mocked (`mock` for both HTTP APIs and **MCP/JSON-RPC stdio servers**), and **diff** runs via linear-space Hirschberg LCS alignment.
 
 ---
 
 ## Install (1 Command)
 
 ```bash
-# Via Go toolchain (Go 1.23+)
 go install github.com/kniajevich/tapwall/cmd/tapwall@latest
 ```
 
@@ -21,19 +20,30 @@ Or download a prebuilt static binary (`linux`, `darwin`, `android-arm64`) from [
 
 ---
 
+## 1-Command Spend-Cap Kill-Switch (`tapwall guard`)
+
+Put a hard `$5.00` kill-switch + loop detector + secret redactor in front of any OpenAI/Anthropic agent with zero code changes:
+
+```bash
+tapwall guard --cap 5.00 --max-calls 100 --listen 127.0.0.1:8787 --upstream https://api.openai.com \
+  -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
+```
+
+- Warns at **80%** of cap and cuts off with **`402 Payment Required`** (no SDK retry loops) at **100%**.
+- Auto-injects `stream_options.include_usage=true` on `/chat/completions` and aborts runaway SSE streams mid-flight.
+- Exposes `X-Tapwall-Spent-USD` and `X-Tapwall-Cap-USD` headers on every response.
+- Writes no cassette files on disk unless `-o trace.twc` is passed.
+
+---
+
 ## 1-Command WOW Demo (no API keys required)
 
 ```bash
-# Record a runaway/leaky script with live blocking + secret redaction
 tapwall record -o demo.twc --fw block --redact -- sh -c '
   echo "{\"step\":1,\"token\":\"sk-live-1234567890abcdef1234567890\"}"
   for i in 1 2 3 4 5 6; do echo "{\"tool\":\"search\",\"q\":\"same\"}"; done
 '
-
-# Inspect recorded timeline, causality parent_id, and firewall alerts
 tapwall inspect demo.twc
-
-# Byte-exact strict replay
 tapwall replay --mode strict demo.twc
 ```
 
@@ -42,8 +52,6 @@ tapwall replay --mode strict demo.twc
 ## Core Usage Scenarios
 
 ### 1. Zero-SDK MCP / JSON-RPC `stdio` Record & Offline Mock Replay
-Record any MCP server once (Claude Desktop, Cursor, or custom agent tools) and replay deterministic tool responses offline with automatic JSON-RPC `id` rebinding:
-
 ```bash
 # Record live MCP server calls
 tapwall record -o mcp.twc -- npx -y @modelcontextprotocol/server-filesystem /tmp
@@ -64,13 +72,13 @@ Drop-in `mcpServers` config example:
 }
 ```
 
-### 2. Zero-SDK HTTP/JSONL Reverse Proxy + Offline Mock Replay
+### 2. HTTP/JSONL Reverse Proxy + Offline Mock Replay
 ```bash
-# Record real API calls (tapwall exports TAPWALL_PROXY_URL automatically to child process)
-tapwall record -o run1.twc --listen 127.0.0.1:8787 --upstream https://api.openai.com \
+# Record real API calls with a $2.00 cap
+tapwall record -o run1.twc --cap 2.00 --listen 127.0.0.1:8787 --upstream https://api.openai.com \
   -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
 
-# Offline mock replay: exact request match by default (--mock-match exact|normalized|method-path)
+# Offline mock replay (--mock-match exact|normalized|method-path)
 tapwall replay --mode mock --mock-match exact --listen 127.0.0.1:8787 run1.twc \
   -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
 ```
@@ -84,17 +92,17 @@ tapwall diff v1.twc v2.twc
 
 ### 4. Crash Recovery (`SIGKILL` / Torn Write)
 ```bash
-# Automatically recovers intact CRC32C records on replay/inspect, or seals in place:
 tapwall repair crashed.twc
 ```
 
 ---
 
-## Built-in Zero-Config Firewall Rules (`--fw off|warn|block`)
+## Built-in Zero-Config Rules (`--fw off|warn|block`)
 
 | Rule | Trigger | `warn` | `block` |
 |---|---|---|---|
-| `FW_LOOP` | `>=5` identical normalized calls in 10s (ignoring `ts`/`nonce`/`req_id`) or `>=3` error-retry cycles | Logs alert + `FW_ALERT` | HTTP `429` / terminates child |
+| `FW_BUDGET` | `--cap` USD spend limit or `--max-calls` reached | Alerts at 80% / 100% | HTTP `402` pre-flight / mid-stream SSE abort |
+| `FW_LOOP` | `>=5` identical normalized calls in 10s or `>=3` error-retry cycles | Logs alert + `FW_ALERT` | HTTP `429` / terminates child |
 | `FW_SECRET` | API keys (`sk-...`, `AKIA...`, `ghp_...`, JWTs, PEMs) + Shannon entropy (`H > 4.5`) | Flags + masks if `--redact` | HTTP `403` / aborts SSE or pipe before egress |
 | `FW_DRIFT` | Payload `>10x` EMA (`>1MB`) or JSON key Jaccard similarity `<0.30` | Logs drift warning | HTTP `502` / halts stream |
 | `FW_DANGER` | `rm -rf /`, `mkfs`, `dd of=/dev/`, `DROP TABLE`, `curl ... \| sh`, `~/.ssh/` writes | Logs danger alert | Drops payload & halts |
@@ -103,18 +111,10 @@ tapwall repair crashed.twc
 
 ## Security Model & Limitations
 
-- **Local dev/test guardrail:** `tapwall` uses deterministic heuristics and regex/entropy checks to catch accidental secret leaks, runaway loops, and schema drift during local development and CI replay. It is **not** an OS sandbox, chroot, or standalone perimeter security boundary.
+- **Local dev/test guardrail:** `tapwall` uses deterministic heuristics, regex/entropy checks, and local token metering to catch accidental leaks, runaway loops, and runaway API bills. It is **not** an OS sandbox, chroot, or standalone perimeter security boundary.
 - **Loopback proxy by default:** Keep `--listen` bound to loopback (`127.0.0.1:8787`). Do **not** expose the proxy directly to untrusted networks without external authentication and TLS termination.
 - **HTTP body limit:** Proxy requests and responses are bounded at `16 MiB` (oversized payloads fail explicitly with `413` / `502` rather than truncating silently).
 - **No TLS MITM:** HTTP capture operates as a local HTTP reverse proxy (`BASE_URL` / `TAPWALL_PROXY_URL`) rather than installing a root CA certificate.
-
----
-
-## Single-File `.twc` Cassette Format
-
-- **64B File Header**: `TWC1` magic, version, flags (`SEALED`, `HAS_REDACTED`), `IndexOffset`, `RecordCount`, `CRC32C`.
-- **88B+ Aligned Record Frames**: `TWRE` magic, `Seq`, `TsMonoNs`, `EventID`, `ParentID`, `Source`, `Op`, `SHA-256(Payload)`, `CRC32C`, compact JSON `Meta`, raw `Payload`, 8-byte zero padding.
-- **Trailing Index + 32B Footer (`TWIX` / `TWFE`)**: O(1) lookup by `Seq`, O(log N) binary search by `TsMonoNs`, and linear forward recovery if unsealed.
 
 ---
 

@@ -33,7 +33,7 @@ func TestCLI_VersionHelpAndSplitDashDash(t *testing.T) {
 	}
 }
 
-func TestCLI_RecordInspectDiffRepair(t *testing.T) {
+func TestCLI_RecordGuardInspectDiffRepair(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -41,8 +41,12 @@ func TestCLI_RecordInspectDiffRepair(t *testing.T) {
 	t.Setenv("GO_WANT_CLI_HELPER", "1")
 	casPath := filepath.Join(t.TempDir(), "cli.twc")
 
-	if code := Run([]string{"record", "-o", casPath, "--", exe, "-test.run=^TestCLIHelperProcess$"}); code != 0 {
+	if code := Run([]string{"record", "-o", casPath, "--cap", "5.0", "--", exe, "-test.run=^TestCLIHelperProcess$"}); code != 0 {
 		t.Fatalf("record exit=%d", code)
+	}
+	// Guard mode runs without writing any cassette file when -o is omitted.
+	if code := Run([]string{"guard", "--cap", "2.0", "--max-calls", "5", "--", exe, "-test.run=^TestCLIHelperProcess$"}); code != 0 {
+		t.Fatalf("guard exit=%d", code)
 	}
 	if code := Run([]string{"inspect", casPath}); code != 0 {
 		t.Fatalf("inspect exit=%d", code)

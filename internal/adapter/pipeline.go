@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/kniajevich/tapwall/internal/budget"
 	"github.com/kniajevich/tapwall/internal/cassette"
 	"github.com/kniajevich/tapwall/internal/causality"
 	"github.com/kniajevich/tapwall/internal/detector"
@@ -20,9 +22,11 @@ type Pipeline struct {
 	Writer    *cassette.Writer
 	Causality *causality.Tracker
 	Firewall  *firewall.Engine
+	Budget    *budget.Limiter
 	WarnOut   io.Writer
 
 	warnMu sync.Mutex
+	memSeq atomic.Uint64
 }
 
 type ProcessResult struct {
@@ -56,6 +60,18 @@ func (p *Pipeline) ProcessFrame(source, op uint16, explicitParent uint64, format
 		})
 	}
 
+	if p.Budget != nil && p.Budget.MaxCalls() > 0 && !isNoise &&
+		source != cassette.SourceHTTPClient && source != cassette.SourceHTTPUpstream {
+		if err := p.Budget.CheckNonHTTPCall(); err != nil {
+			dec.Action = firewall.ActionBlock
+			dec.Flags |= cassette.FlagFWBlock
+			dec.Findings = append(dec.Findings, firewall.Finding{
+				Rule:   "FW_BUDGET",
+				Reason: err.Error(),
+			})
+		}
+	}
+
 	return p.recordWithDecision(source, op, parentID, isNoise, format, meta, payload, dec)
 }
 
@@ -82,16 +98,23 @@ func (p *Pipeline) recordWithDecision(source, op uint16, parentID uint64, isNois
 		storedPayload = dec.Redacted
 	}
 
-	info, err := p.Writer.Append(cassette.EventInput{
-		Flags:    flags,
-		ParentID: parentID,
-		Source:   source,
-		Op:       op,
-		Meta:     meta,
-		Payload:  storedPayload,
-	})
-	if err != nil {
-		return ProcessResult{}, err
+	var info cassette.RecordInfo
+	if p.Writer != nil {
+		var err error
+		info, err = p.Writer.Append(cassette.EventInput{
+			Flags:    flags,
+			ParentID: parentID,
+			Source:   source,
+			Op:       op,
+			Meta:     meta,
+			Payload:  storedPayload,
+		})
+		if err != nil {
+			return ProcessResult{}, err
+		}
+	} else {
+		seq := p.memSeq.Add(1)
+		info = cassette.RecordInfo{Seq: seq, EventID: seq}
 	}
 
 	if p.Causality != nil && dec.Action != firewall.ActionBlock {
@@ -127,6 +150,9 @@ func (p *Pipeline) emitAlerts(parentInfo cassette.RecordInfo, dec firewall.Decis
 		p.warnMu.Unlock()
 	}
 
+	if p.Writer == nil {
+		return
+	}
 	alertPayload, err := json.Marshal(struct {
 		Action   string             `json:"action"`
 		Seq      uint64             `json:"target_seq"`

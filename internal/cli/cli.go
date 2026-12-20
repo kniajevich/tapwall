@@ -19,7 +19,7 @@ import (
 	"github.com/kniajevich/tapwall/internal/firewall"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 func Run(args []string) int {
 	if len(args) == 0 {
@@ -38,7 +38,9 @@ func Run(args []string) int {
 		printUsage(os.Stdout)
 		return 0
 	case "record":
-		return cmdRecord(ctx, args[1:])
+		return cmdRecord(ctx, args[1:], false)
+	case "guard":
+		return cmdRecord(ctx, args[1:], true)
 	case "replay":
 		return cmdReplay(ctx, args[1:])
 	case "diff":
@@ -54,15 +56,28 @@ func Run(args []string) int {
 	}
 }
 
-func cmdRecord(ctx context.Context, args []string) int {
+func cmdRecord(ctx context.Context, args []string, guardMode bool) int {
 	flagArgs, cmdArgs := splitDashDash(args)
-	fs := flag.NewFlagSet("record", flag.ContinueOnError)
+	name := "record"
+	defFW := "warn"
+	defRedact := false
+	if guardMode {
+		name = "guard"
+		defFW = "block"
+		defRedact = true
+	}
+
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	outPath := fs.String("o", "", "output cassette file (.twc)")
+	outPath := fs.String("o", "", "output cassette file (.twc; optional in guard mode)")
 	listen := fs.String("listen", "", "HTTP reverse-proxy listen address (e.g. 127.0.0.1:8787)")
 	upstream := fs.String("upstream", "", "upstream base URL for HTTP proxy")
-	fwStr := fs.String("fw", "warn", "firewall mode: off|warn|block")
-	redact := fs.Bool("redact", false, "redact detected secrets inside cassette")
+	fwStr := fs.String("fw", defFW, "firewall mode: off|warn|block")
+	redact := fs.Bool("redact", defRedact, "redact detected secrets inside cassette")
+	capUSD := fs.Float64("cap", 0, "hard spend cap in USD for LLM API calls (0 = unlimited)")
+	maxCalls := fs.Uint64("max-calls", 0, "max outbound/tool calls before tripping stop-cock (0 = unlimited)")
+	priceIn := fs.Float64("price-in", 0, "override input token price in USD per 1M tokens")
+	priceOut := fs.Float64("price-out", 0, "override output token price in USD per 1M tokens")
 	flushMs := fs.Int("flush-ms", 250, "periodic fsync interval in ms")
 
 	if err := fs.Parse(flagArgs); err != nil {
@@ -74,12 +89,12 @@ func cmdRecord(ctx context.Context, args []string) int {
 
 	fwMode, err := firewall.ParseMode(*fwStr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "tapwall record: %v\n", err)
+		fmt.Fprintf(os.Stderr, "tapwall %s: %v\n", name, err)
 		return 2
 	}
 
 	output := *outPath
-	if output == "" {
+	if output == "" && !guardMode {
 		output = fmt.Sprintf("trace-%s.twc", time.Now().Format("20060102-150405"))
 	}
 
@@ -89,26 +104,38 @@ func cmdRecord(ctx context.Context, args []string) int {
 	}
 
 	code, err := engine.RunRecord(ctx, engine.RecordOptions{
-		OutputPath: output,
-		ListenAddr: *listen,
-		Upstream:   *upstream,
-		FWMode:     fwMode,
-		Redact:     *redact,
-		FlushEvery: time.Duration(*flushMs) * time.Millisecond,
-		Args:       cmdArgs,
-		Stdin:      stdinReader,
-		Stdout:     os.Stdout,
-		Stderr:     os.Stderr,
-		WarnOut:    os.Stderr,
+		OutputPath:  output,
+		ListenAddr:  *listen,
+		Upstream:    *upstream,
+		FWMode:      fwMode,
+		Redact:      *redact,
+		CapUSD:      *capUSD,
+		MaxCalls:    *maxCalls,
+		PriceInUSD:  *priceIn,
+		PriceOutUSD: *priceOut,
+		FlushEvery:  time.Duration(*flushMs) * time.Millisecond,
+		Args:        cmdArgs,
+		Stdin:       stdinReader,
+		Stdout:      os.Stdout,
+		Stderr:      os.Stderr,
+		WarnOut:     os.Stderr,
 		OnProxyReady: func(baseURL string) {
-			fmt.Fprintf(os.Stderr, "[tapwall] proxy listening on %s -> %s\n", baseURL, *upstream)
+			if *capUSD > 0 {
+				fmt.Fprintf(os.Stderr, "[tapwall] proxy listening on %s -> %s (cap=$%.2f)\n", baseURL, *upstream, *capUSD)
+			} else {
+				fmt.Fprintf(os.Stderr, "[tapwall] proxy listening on %s -> %s\n", baseURL, *upstream)
+			}
 		},
 	})
 	if err != nil && !errors.Is(err, context.Canceled) {
 		if errors.Is(err, adapter.ErrBlockedByFirewall) {
-			fmt.Fprintf(os.Stderr, "[tapwall] execution halted by firewall -> %s\n", output)
+			if output != "" {
+				fmt.Fprintf(os.Stderr, "[tapwall] execution halted by firewall -> %s\n", output)
+			} else {
+				fmt.Fprintln(os.Stderr, "[tapwall] execution halted by firewall")
+			}
 		} else {
-			fmt.Fprintf(os.Stderr, "tapwall record: %v\n", err)
+			fmt.Fprintf(os.Stderr, "tapwall %s: %v\n", name, err)
 		}
 	}
 	return code
@@ -274,9 +301,10 @@ func splitDashDash(args []string) (flagArgs, cmdArgs []string) {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, `tapwall - adaptive zero-config replay firewall
+	_, _ = fmt.Fprintln(w, `tapwall - adaptive zero-config replay firewall & LLM spend-cap
 
 Usage:
+  tapwall guard   [flags] [-- <cmd> [args...]]   # live spend-cap + block + redact (no .twc unless -o)
   tapwall record  [flags] [-- <cmd> [args...]]
   tapwall replay  [flags] <cassette.twc> [-- <cmd> [args...]]
   tapwall diff    [flags] <a.twc> <b.twc>

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kniajevich/tapwall/internal/budget"
 	"github.com/kniajevich/tapwall/internal/cassette"
 	"github.com/kniajevich/tapwall/internal/causality"
 	"github.com/kniajevich/tapwall/internal/detector"
@@ -276,6 +277,91 @@ func TestHTTPProxy_RecordSSEAndBlockSecretAndLoop(t *testing.T) {
 	})
 	if !foundBlockedSSE {
 		t.Fatalf("did not find FlagFWBlock OpHTTPResp for /sse-leak in cassette")
+	}
+}
+
+func TestHTTPProxy_BudgetSpendCapAndMidStreamSSEKill(t *testing.T) {
+	var upstreamHits int
+	var sawIncludeUsage bool
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		b, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(b), `"include_usage":true`) {
+			sawIncludeUsage = true
+		}
+		if r.URL.Path == "/v1/chat/completions" && strings.Contains(string(b), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			for i := 0; i < 10; i++ {
+				_, _ = fmt.Fprintf(w, "data: {\"delta\":%q}\n\n", strings.Repeat("A", 200))
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"usage":{"prompt_tokens":1000,"completion_tokens":500}}`))
+	}))
+	defer up.Close()
+
+	var warnBuf bytes.Buffer
+	// Zero-cassette mode (Writer: nil, like tapwall guard) + $0.01 spend cap.
+	p := &Pipeline{
+		Firewall: firewall.NewEngine(firewall.Config{Mode: firewall.ModeBlock}),
+		Budget:   budget.NewLimiter(budget.Config{CapUSD: 0.01, WarnOut: &warnBuf}),
+		WarnOut:  &warnBuf,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ps, err := StartProxy(ctx, ProxyConfig{ListenAddr: "127.0.0.1:0", Upstream: up.URL}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps.Close()
+
+	// Call #1: gpt-5.4 1000 in ($0.0025) + 500 out ($0.0075) = $0.0100 -> reaches exact cap!
+	resp1, err := http.Post(ps.BaseURL()+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-5.4","q":"first"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || resp1.Header.Get("X-Tapwall-Spent-USD") == "" {
+		t.Fatalf("expected 200 + X-Tapwall-Spent-USD, got status=%d headers=%v", resp1.StatusCode, resp1.Header)
+	}
+
+	// Call #2: MUST be blocked with 402 BEFORE hitting upstream!
+	resp2, err := http.Post(ps.BaseURL()+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-5.4","q":"second"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected 402 Payment Required on cap exceed, got %d", resp2.StatusCode)
+	}
+	if upstreamHits != 1 {
+		t.Fatalf("blocked call #2 must not hit upstream, hits=%d", upstreamHits)
+	}
+
+	// Part B: Mid-stream SSE kill + stream_options.include_usage injection.
+	p2 := &Pipeline{
+		Budget: budget.NewLimiter(budget.Config{CapUSD: 0.002}),
+	}
+	ps2, err := StartProxy(ctx, ProxyConfig{ListenAddr: "127.0.0.1:0", Upstream: up.URL}, p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ps2.Close()
+
+	sseResp, err := http.Post(ps2.BaseURL()+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"gpt-5.4","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseBody, _ := io.ReadAll(sseResp.Body)
+	_ = sseResp.Body.Close()
+	if !sawIncludeUsage {
+		t.Fatalf("expected proxy to inject stream_options.include_usage")
+	}
+	if !strings.Contains(string(sseBody), "tapwall_error") {
+		t.Fatalf("expected mid-stream tapwall_error abort, got %q", sseBody)
 	}
 }
 

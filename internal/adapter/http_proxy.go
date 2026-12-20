@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kniajevich/tapwall/internal/budget"
 	"github.com/kniajevich/tapwall/internal/cassette"
 	"github.com/kniajevich/tapwall/internal/detector"
 	"github.com/kniajevich/tapwall/internal/firewall"
@@ -146,21 +147,45 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var res budget.Reservation
+	if ps.pipeline != nil && ps.pipeline.Budget != nil {
+		var berr error
+		res, berr = ps.pipeline.Budget.CheckRequest(reqBody)
+		if berr != nil {
+			findings := []firewall.Finding{{Rule: "FW_BUDGET", Reason: berr.Error()}}
+			respMeta, _ := json.Marshal(struct {
+				HTTPMethod string `json:"http_method"`
+				HTTPPath   string `json:"http_path"`
+				HTTPStatus int    `json:"http_status"`
+			}{HTTPMethod: r.Method, HTTPPath: r.URL.Path, HTTPStatus: http.StatusPaymentRequired})
+			ps.writeAndRecordErrorResp(w, http.StatusPaymentRequired, reqRes.Info.EventID, respMeta, berr.Error(), findings)
+			return
+		}
+	}
+
+	forwardBody := reqBody
+	if ps.pipeline != nil && ps.pipeline.Budget != nil && ps.pipeline.Budget.Enabled() {
+		forwardBody = injectOpenAIStreamUsage(r.URL.Path, reqBody)
+	}
+
 	targetURL := *ps.upstream
 	targetURL.Path = singleJoiningSlash(ps.upstream.Path, r.URL.Path)
 	targetURL.RawQuery = r.URL.RawQuery
 
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(reqBody))
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(forwardBody))
 	if err != nil {
+		ps.pipeline.Budget.Release(res)
 		http.Error(w, "tapwall: invalid upstream request", http.StatusBadGateway)
 		return
 	}
 	copyProxyHeaders(outReq.Header, r.Header)
 	outReq.Header.Del("Accept-Encoding")
+	outReq.Header.Del("Content-Length")
 	outReq.Host = ps.upstream.Host
 
 	resp, err := ps.client.Do(outReq)
 	if err != nil {
+		ps.pipeline.Budget.Release(res)
 		http.Error(w, fmt.Sprintf("tapwall: upstream error: %v", err), http.StatusBadGateway)
 		return
 	}
@@ -177,12 +202,13 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		ps.handleSSE(w, resp, reqRes.Info.EventID, respMeta)
+		ps.handleSSE(w, resp, reqRes.Info.EventID, respMeta, res)
 		return
 	}
 
 	respBody, err := readBoundedBody(resp.Body, maxProxyBodyBytes)
 	if err != nil {
+		ps.pipeline.Budget.Release(res)
 		if errors.Is(err, errBodyTooLarge) {
 			ps.writeAndRecordErrorResp(w, http.StatusBadGateway, reqRes.Info.EventID, respMeta, "tapwall: upstream response exceeds 16 MiB limit", nil)
 			return
@@ -190,6 +216,8 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "tapwall: failed reading upstream response", http.StatusBadGateway)
 		return
 	}
+
+	ps.pipeline.Budget.Commit(res, respBody)
 
 	rawResp := formatRawResponse(resp.StatusCode, resp.Header, respBody)
 	respRes, err := ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqRes.Info.EventID, detector.FormatHTTP, respMeta, rawResp, nil)
@@ -205,8 +233,20 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyProxyHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Length")
 	w.Header().Del("Content-Encoding")
+	ps.setBudgetHeaders(w.Header())
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
+}
+
+func (ps *ProxyServer) setBudgetHeaders(h http.Header) {
+	if ps.pipeline == nil || ps.pipeline.Budget == nil {
+		return
+	}
+	st := ps.pipeline.Budget.Status()
+	h.Set("X-Tapwall-Spent-USD", fmt.Sprintf("%.6f", st.SpentUSD()))
+	if st.CapNano > 0 {
+		h.Set("X-Tapwall-Cap-USD", fmt.Sprintf("%.6f", st.CapUSD()))
+	}
 }
 
 func (ps *ProxyServer) writeAndRecordErrorResp(w http.ResponseWriter, status int, reqEventID uint64, respMeta []byte, msg string, findings []firewall.Finding) {
@@ -215,11 +255,12 @@ func (ps *ProxyServer) writeAndRecordErrorResp(w http.ResponseWriter, status int
 	rawResp := formatRawResponse(status, errHdr, errBody)
 	_, _ = ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, nil)
 	w.Header().Set("Content-Type", "application/json")
+	ps.setBudgetHeaders(w.Header())
 	w.WriteHeader(status)
 	_, _ = w.Write(errBody)
 }
 
-func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, reqEventID uint64, respMeta []byte) {
+func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, reqEventID uint64, respMeta []byte, res budget.Reservation) {
 	fl, _ := w.(http.Flusher)
 	headersSent := false
 	sendHeaders := func() {
@@ -229,6 +270,7 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 		copyProxyHeaders(w.Header(), resp.Header)
 		w.Header().Del("Content-Length")
 		w.Header().Del("Content-Encoding")
+		ps.setBudgetHeaders(w.Header())
 		w.WriteHeader(resp.StatusCode)
 		headersSent = true
 	}
@@ -242,12 +284,14 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 	var blockedDec *firewall.Decision
 	var warnFindings []firewall.Finding
 	var warnFlags uint32
+	budgetAborted := false
 
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
 			rawReadBytes += len(line)
 			if rawReadBytes > maxProxyBodyBytes {
+				ps.pipeline.Budget.Commit(res, buf.Bytes())
 				if !headersSent {
 					ps.writeAndRecordErrorResp(w, http.StatusBadGateway, reqEventID, respMeta, "tapwall: upstream SSE response exceeds 16 MiB limit", nil)
 				} else {
@@ -261,6 +305,11 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 					_, _ = ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, nil)
 				}
 				return
+			}
+
+			if ps.pipeline != nil && ps.pipeline.Budget != nil && ps.pipeline.Budget.CheckStreamDelta(res, rawReadBytes) {
+				budgetAborted = true
+				break
 			}
 
 			casLine := line
@@ -277,7 +326,6 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 				}
 				if dec.Action == firewall.ActionBlock {
 					decCopy := dec
-					// Per-line redaction was applied into casLine; never overwrite full HTTP rawResp with a single line.
 					decCopy.Redacted = nil
 					blockedDec = &decCopy
 					if dec.Redacted != nil {
@@ -301,6 +349,25 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 		if err != nil {
 			break
 		}
+	}
+
+	ps.pipeline.Budget.Commit(res, buf.Bytes())
+
+	if budgetAborted {
+		msg := ps.pipeline.Budget.Status().TripReason
+		if !headersSent {
+			ps.writeAndRecordErrorResp(w, http.StatusPaymentRequired, reqEventID, respMeta, msg, nil)
+		} else {
+			sseErr := []byte(fmt.Sprintf("event: tapwall_error\ndata: {\"error\":%q}\n\n", msg))
+			buf.Write(sseErr)
+			rawResp := formatRawResponse(resp.StatusCode, resp.Header, buf.Bytes())
+			_, _ = ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, nil)
+			_, _ = w.Write(sseErr)
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		return
 	}
 
 	if blockedDec != nil {
@@ -338,6 +405,29 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 		return
 	}
 	_, _ = ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, nil)
+}
+
+func injectOpenAIStreamUsage(path string, reqBody []byte) []byte {
+	if !strings.Contains(strings.ToLower(path), "chat/completions") || len(reqBody) == 0 || len(reqBody) > 1024*1024 {
+		return reqBody
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(reqBody, &obj); err != nil {
+		return reqBody
+	}
+	stream, _ := obj["stream"].(bool)
+	if !stream {
+		return reqBody
+	}
+	if _, has := obj["stream_options"]; has {
+		return reqBody
+	}
+	obj["stream_options"] = map[string]any{"include_usage": true}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return reqBody
+	}
+	return out
 }
 
 func formatRawRequest(r *http.Request, body []byte) []byte {

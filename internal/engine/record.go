@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/kniajevich/tapwall/internal/adapter"
+	"github.com/kniajevich/tapwall/internal/budget"
 	"github.com/kniajevich/tapwall/internal/cassette"
 	"github.com/kniajevich/tapwall/internal/causality"
 	"github.com/kniajevich/tapwall/internal/detector"
@@ -15,11 +16,15 @@ import (
 )
 
 type RecordOptions struct {
-	OutputPath   string
+	OutputPath   string // Optional: if empty, runs live guard without writing a .twc cassette.
 	ListenAddr   string
 	Upstream     string
 	FWMode       firewall.Mode
 	Redact       bool
+	CapUSD       float64
+	MaxCalls     uint64
+	PriceInUSD   float64
+	PriceOutUSD  float64
 	FlushEvery   time.Duration
 	Args         []string
 	Env          []string
@@ -31,9 +36,6 @@ type RecordOptions struct {
 }
 
 func RunRecord(ctx context.Context, opts RecordOptions) (int, error) {
-	if opts.OutputPath == "" {
-		return 2, fmt.Errorf("record: output path is required")
-	}
 	if opts.ListenAddr != "" && opts.Upstream == "" {
 		return 2, fmt.Errorf("record: --upstream is required when --listen is set")
 	}
@@ -47,42 +49,65 @@ func RunRecord(ctx context.Context, opts RecordOptions) (int, error) {
 		opts.FlushEvery = 250 * time.Millisecond
 	}
 
-	w, err := cassette.Create(opts.OutputPath)
-	if err != nil {
-		return 1, err
+	var (
+		w        *cassette.Writer
+		syncStop chan struct{}
+	)
+	if opts.OutputPath != "" {
+		var err error
+		w, err = cassette.Create(opts.OutputPath)
+		if err != nil {
+			return 1, err
+		}
+		syncStop = make(chan struct{})
+		go func() {
+			t := time.NewTicker(opts.FlushEvery)
+			defer t.Stop()
+			for {
+				select {
+				case <-t.C:
+					_ = w.Sync()
+				case <-syncStop:
+					return
+				}
+			}
+		}()
 	}
 
-	syncStop := make(chan struct{})
-	go func() {
-		t := time.NewTicker(opts.FlushEvery)
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				_ = w.Sync()
-			case <-syncStop:
-				return
-			}
-		}
-	}()
+	var lim *budget.Limiter
+	if opts.CapUSD > 0 || opts.MaxCalls > 0 {
+		lim = budget.NewLimiter(budget.Config{
+			CapUSD:      opts.CapUSD,
+			MaxCalls:    opts.MaxCalls,
+			PriceInUSD:  opts.PriceInUSD,
+			PriceOutUSD: opts.PriceOutUSD,
+			WarnOut:     opts.WarnOut,
+		})
+	}
 
 	p := &adapter.Pipeline{
 		Writer:    w,
 		Causality: causality.NewTracker(),
 		Firewall:  firewall.NewEngine(firewall.Config{Mode: opts.FWMode, Redact: opts.Redact}),
+		Budget:    lim,
 		WarnOut:   opts.WarnOut,
 	}
 
 	var proxy *adapter.ProxyServer
 	childEnv := append([]string(nil), opts.Env...)
 	if opts.ListenAddr != "" {
+		var err error
 		proxy, err = adapter.StartProxy(ctx, adapter.ProxyConfig{
 			ListenAddr: opts.ListenAddr,
 			Upstream:   opts.Upstream,
 		}, p)
 		if err != nil {
-			close(syncStop)
-			_ = w.Close()
+			if syncStop != nil {
+				close(syncStop)
+			}
+			if w != nil {
+				_ = w.Close()
+			}
 			return 1, err
 		}
 		childEnv = append(childEnv, "TAPWALL_PROXY_URL="+proxy.BaseURL())
@@ -118,10 +143,20 @@ func RunRecord(ctx context.Context, opts RecordOptions) (int, error) {
 	if proxy != nil {
 		_ = proxy.Close()
 	}
-	close(syncStop)
-	if closeErr := w.Close(); closeErr != nil && runErr == nil {
-		runErr = closeErr
-		exitCode = 1
+	if syncStop != nil {
+		close(syncStop)
+	}
+	if w != nil {
+		if closeErr := w.Close(); closeErr != nil && runErr == nil {
+			runErr = closeErr
+			exitCode = 1
+		}
+	}
+
+	if lim != nil && lim.Enabled() && opts.WarnOut != nil {
+		st := lim.Status()
+		_, _ = fmt.Fprintf(opts.WarnOut, "[tapwall:budget] summary: calls=%d spent=$%.4f cap=$%.4f tripped=%v\n",
+			st.Calls, st.SpentUSD(), st.CapUSD(), st.Tripped)
 	}
 	return exitCode, runErr
 }
