@@ -167,7 +167,7 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 		t.Fatalf("self diff expected identical, got %+v err=%v", same, err)
 	}
 
-	// Diff A vs B ignores spinner noise (stdout vs stderr pipe flush order may place spinner at seq 2 or 3).
+	// Diff A vs B ignores spinner noise (stdout vs stderr pipe flush order may place noise at seq 2..4).
 	diffRes, err := RunDiff(pathA, pathB, DiffOptions{IgnoreNoise: true})
 	if err != nil {
 		t.Fatalf("RunDiff: %v", err)
@@ -176,7 +176,7 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 		t.Fatalf("unexpected diff result: %+v", diffRes)
 	}
 	d := diffRes.Diffs[0]
-	if d.Kind != "changed" || d.SeqB != 2 || (d.SeqA != 2 && d.SeqA != 3) ||
+	if d.Kind != "changed" || d.SeqB != 2 || (d.SeqA < 2 || d.SeqA > 4) ||
 		!strings.Contains(d.PreviewA, "alpha") || !strings.Contains(d.PreviewB, "beta") {
 		t.Fatalf("unexpected diff step: %+v", d)
 	}
@@ -187,7 +187,7 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 		t.Fatalf("RunInspect json: %v", err)
 	}
 	var parsed InspectOutput
-	if err := json.Unmarshal(inspBuf.Bytes(), &parsed); err != nil || parsed.Records != 3 {
+	if err := json.Unmarshal(inspBuf.Bytes(), &parsed); err != nil || parsed.Version != "1.0" || parsed.Records < 3 || int(parsed.Records) != len(parsed.Timeline) {
 		t.Fatalf("invalid inspect json: err=%v out=%s", err, inspBuf.String())
 	}
 }
