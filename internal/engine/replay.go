@@ -88,6 +88,7 @@ type ReplayOptions struct {
 	Upstream     string
 	OnMiss       MissPolicy
 	MockMatch    MockMatchPolicy
+	StdioRPC     bool
 	Speed        float64
 	Args         []string
 	Env          []string
@@ -394,6 +395,16 @@ func (ms *mockStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func runMockReplay(ctx context.Context, r *cassette.Reader, opts ReplayOptions) (int, error) {
+	if opts.StdioRPC || (len(opts.Args) == 0 && opts.ListenAddr == "") {
+		rpcStore, err := buildStdioRPCStore(r, opts)
+		if err != nil {
+			return 1, err
+		}
+		if len(rpcStore.entries) > 0 || opts.StdioRPC {
+			return runStdioRPCMock(ctx, rpcStore, opts)
+		}
+	}
+
 	store, err := buildMockStore(r, opts)
 	if err != nil {
 		return 1, err
@@ -433,7 +444,7 @@ func runMockReplay(ctx context.Context, r *cassette.Reader, opts ReplayOptions) 
 
 	if len(opts.Args) == 0 {
 		if srv == nil {
-			return 2, fmt.Errorf("replay --mode mock: specify a command after -- or --listen")
+			return 2, fmt.Errorf("replay --mode mock: specify a command after --, --listen, or --stdio-rpc")
 		}
 		<-ctx.Done()
 		return 0, nil

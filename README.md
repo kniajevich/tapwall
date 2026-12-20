@@ -2,59 +2,90 @@
 
 **Adaptive zero-config replay firewall** — a single static binary with **no Docker, no databases, no mandatory SDKs, and zero external Go dependencies**.
 
-Wrap any CLI process, stdin/stdout pipe, or local HTTP/JSONL API stream to:
+Wrap any CLI process, **MCP (`stdio` JSON-RPC) server**, pipe, or local HTTP/JSONL API stream to:
 1. **Auto-detect** formats (`HTTP/1.x`, `JSONL`, `stdio` text, `raw binary` frames) without schema config.
 2. **Audit live** with 4 zero-config heuristic rules (`FW_LOOP`, `FW_SECRET`, `FW_DRIFT`, `FW_DANGER`).
 3. **Record** into a crash-safe, single-file `.twc` cassette (CRC32C Castagnoli, O(1) seq seek, O(log N) time seek).
-4. **Replay** byte-exact (`strict`) or offline-mocked (`mock`, strict exact matching by default) while your local code still executes live, and **diff** runs via LCS alignment.
+4. **Replay** byte-exact (`strict`) or offline-mocked (`mock` for both HTTP APIs and **MCP/JSON-RPC stdio servers**) while your local code still executes live, and **diff** runs via linear-space Hirschberg LCS alignment.
+
+---
+
+## Install (1 Command)
+
+```bash
+# Via Go toolchain (Go 1.23+)
+go install github.com/kniajevich/tapwall/cmd/tapwall@latest
+```
+
+Or download a prebuilt static binary (`linux`, `darwin`, `android-arm64`) from [GitHub Releases](https://github.com/kniajevich/tapwall/releases), or build locally with `make build`.
 
 ---
 
 ## 1-Command WOW Demo (no API keys required)
 
 ```bash
-# Build static binary
-make build
-
 # Record a runaway/leaky script with live blocking + secret redaction
-./bin/tapwall record -o demo.twc --fw block --redact -- sh -c '
+tapwall record -o demo.twc --fw block --redact -- sh -c '
   echo "{\"step\":1,\"token\":\"sk-live-1234567890abcdef1234567890\"}"
   for i in 1 2 3 4 5 6; do echo "{\"tool\":\"search\",\"q\":\"same\"}"; done
 '
 
 # Inspect recorded timeline, causality parent_id, and firewall alerts
-./bin/tapwall inspect demo.twc
+tapwall inspect demo.twc
 
 # Byte-exact strict replay
-./bin/tapwall replay --mode strict demo.twc
+tapwall replay --mode strict demo.twc
 ```
 
 ---
 
-## 3 Core Usage Scenarios
+## Core Usage Scenarios
 
-### 1. Zero-SDK HTTP/JSONL Reverse Proxy + Offline Mock Replay
+### 1. Zero-SDK MCP / JSON-RPC `stdio` Record & Offline Mock Replay
+Record any MCP server once (Claude Desktop, Cursor, or custom agent tools) and replay deterministic tool responses offline with automatic JSON-RPC `id` rebinding:
+
+```bash
+# Record live MCP server calls
+tapwall record -o mcp.twc -- npx -y @modelcontextprotocol/server-filesystem /tmp
+
+# Replay offline as a drop-in MCP stdio server (rewrites incoming JSON-RPC ids automatically)
+tapwall replay --mode mock mcp.twc
+```
+
+Drop-in `mcpServers` config example:
+```json
+{
+  "mcpServers": {
+    "filesystem-mock": {
+      "command": "tapwall",
+      "args": ["replay", "--mode", "mock", "/path/to/mcp.twc"]
+    }
+  }
+}
+```
+
+### 2. Zero-SDK HTTP/JSONL Reverse Proxy + Offline Mock Replay
 ```bash
 # Record real API calls (tapwall exports TAPWALL_PROXY_URL automatically to child process)
-./bin/tapwall record -o run1.twc --listen 127.0.0.1:8787 --upstream https://api.openai.com \
+tapwall record -o run1.twc --listen 127.0.0.1:8787 --upstream https://api.openai.com \
   -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
 
 # Offline mock replay: exact request match by default (--mock-match exact|normalized|method-path)
-./bin/tapwall replay --mode mock --mock-match exact --listen 127.0.0.1:8787 run1.twc \
+tapwall replay --mode mock --mock-match exact --listen 127.0.0.1:8787 run1.twc \
   -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
 ```
 
-### 2. Pipe / Raw Binary Telemetry + LCS Step Diff
+### 3. Pipe / Raw Binary Telemetry + LCS Step Diff
 ```bash
-cat frames_v1.bin | ./bin/tapwall record -o v1.twc
-cat frames_v2.bin | ./bin/tapwall record -o v2.twc
-./bin/tapwall diff v1.twc v2.twc
+cat frames_v1.bin | tapwall record -o v1.twc
+cat frames_v2.bin | tapwall record -o v2.twc
+tapwall diff v1.twc v2.twc
 ```
 
-### 3. Crash Recovery (`SIGKILL` / Torn Write)
+### 4. Crash Recovery (`SIGKILL` / Torn Write)
 ```bash
 # Automatically recovers intact CRC32C records on replay/inspect, or seals in place:
-./bin/tapwall repair crashed.twc
+tapwall repair crashed.twc
 ```
 
 ---

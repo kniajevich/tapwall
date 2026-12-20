@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -59,6 +60,37 @@ func TestHelperProcess(t *testing.T) {
 		b, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		fmt.Fprintf(os.Stdout, "%d:%s\n", resp.StatusCode, strings.TrimSpace(string(b)))
+		os.Exit(0)
+	case "mcp_server":
+		sc := bufio.NewScanner(os.Stdin)
+		for sc.Scan() {
+			line := sc.Bytes()
+			var req map[string]any
+			if err := json.Unmarshal(line, &req); err != nil {
+				continue
+			}
+			method, _ := req["method"].(string)
+			id, hasID := req["id"]
+			if !hasID || id == nil {
+				continue // notification
+			}
+			switch method {
+			case "initialize":
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result":  map[string]any{"protocolVersion": "2024-11-05", "serverInfo": map[string]string{"name": "demo-mcp"}},
+				})
+				fmt.Fprintln(os.Stdout, string(resp))
+			case "tools/call":
+				resp, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result":  map[string]any{"content": []map[string]string{{"type": "text", "text": "real-tool-output"}}},
+				})
+				fmt.Fprintln(os.Stdout, string(resp))
+			}
+		}
 		os.Exit(0)
 	case "stdio_a":
 		fmt.Fprintln(os.Stdout, `{"step":1}`)
@@ -171,6 +203,76 @@ func TestE2E_RecordAndOfflineMockReplay(t *testing.T) {
 	})
 	if err != nil || code != 0 || !strings.Contains(normOut.String(), `200:{"answer":"upstream-one"`) {
 		t.Fatalf("normalized mock match failed: code=%d err=%v out=%q", code, err, normOut.String())
+	}
+}
+
+func TestE2E_MCPRecordAndStdioMockReplay(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpCassette := filepath.Join(t.TempDir(), "mcp.twc")
+
+	// 1. Record a real MCP stdio session.
+	recInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"cursor"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a.txt"}}}`,
+	}, "\n") + "\n"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var recOut bytes.Buffer
+	code, err := RunRecord(ctx, RecordOptions{
+		OutputPath: mcpCassette,
+		FWMode:     firewall.ModeWarn,
+		Args:       []string{exe, "-test.run=^TestHelperProcess$"},
+		Env:        []string{"GO_WANT_HELPER_PROCESS=1", "TAPWALL_E2E_MODE=mcp_server"},
+		Stdin:      strings.NewReader(recInput),
+		Stdout:     &recOut,
+		Stderr:     io.Discard,
+		WarnOut:    io.Discard,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("MCP RunRecord failed: code=%d err=%v", code, err)
+	}
+	if !strings.Contains(recOut.String(), "real-tool-output") {
+		t.Fatalf("unexpected MCP record stdout: %q", recOut.String())
+	}
+
+	// 2. Offline stdio mock replay with DIFFERENT JSON-RPC request IDs (101, 102) and an unmatched call (103).
+	mockInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":101,"method":"initialize","params":{"clientInfo":{"name":"cursor"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"a.txt"}}}`,
+		`{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"drop_db"}}`,
+	}, "\n") + "\n"
+
+	var mockOut bytes.Buffer
+	code, err = RunReplay(ctx, ReplayOptions{
+		CassettePath: mcpCassette,
+		Mode:         ModeMock,
+		Stdin:        strings.NewReader(mockInput),
+		Stdout:       &mockOut,
+		Stderr:       io.Discard,
+		WarnOut:      io.Discard,
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("MCP RunReplay mock failed: code=%d err=%v", code, err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(mockOut.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSON-RPC responses (notification skipped), got %d: %q", len(lines), mockOut.String())
+	}
+	if !strings.Contains(lines[0], `"id":101`) || !strings.Contains(lines[0], "demo-mcp") {
+		t.Fatalf("unexpected initialize mock response: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"id":102`) || !strings.Contains(lines[1], "real-tool-output") {
+		t.Fatalf("unexpected tools/call mock response: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `"id":103`) || !strings.Contains(lines[2], `-32001`) {
+		t.Fatalf("expected -32001 JSON-RPC miss for drop_db, got: %s", lines[2])
 	}
 }
 

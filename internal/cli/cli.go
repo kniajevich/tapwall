@@ -19,7 +19,7 @@ import (
 	"github.com/kniajevich/tapwall/internal/firewall"
 )
 
-const Version = "0.1.2"
+const Version = "0.2.0"
 
 func Run(args []string) int {
 	if len(args) == 0 {
@@ -123,6 +123,7 @@ func cmdReplay(ctx context.Context, args []string) int {
 	upstream := fs.String("upstream", "", "fallback upstream URL when --on-miss=passthrough")
 	onMissStr := fs.String("on-miss", "fail", "mock miss policy: fail|passthrough")
 	mockMatchStr := fs.String("mock-match", "exact", "mock request matching: exact|normalized|method-path")
+	stdioRPC := fs.Bool("stdio-rpc", false, "run as MCP/JSON-RPC stdio mock server")
 	speed := fs.Float64("speed", 0, "strict replay time multiplier (0 = instant, 1.0 = real-time)")
 
 	if err := fs.Parse(flagArgs); err != nil {
@@ -139,7 +140,7 @@ func cmdReplay(ctx context.Context, args []string) int {
 	}
 
 	if *modeStr == "" {
-		if *listen != "" || len(cmdArgs) > 0 {
+		if *listen != "" || len(cmdArgs) > 0 || *stdioRPC {
 			*modeStr = "mock"
 		} else {
 			*modeStr = "strict"
@@ -168,6 +169,7 @@ func cmdReplay(ctx context.Context, args []string) int {
 		Upstream:     *upstream,
 		OnMiss:       onMiss,
 		MockMatch:    mockMatch,
+		StdioRPC:     *stdioRPC,
 		Speed:        *speed,
 		Args:         cmdArgs,
 		Stdin:        os.Stdin,
