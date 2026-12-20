@@ -1,0 +1,135 @@
+package adapter
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/kniajevich/tapwall/internal/cassette"
+	"github.com/kniajevich/tapwall/internal/causality"
+	"github.com/kniajevich/tapwall/internal/detector"
+	"github.com/kniajevich/tapwall/internal/firewall"
+)
+
+var ErrBlockedByFirewall = errors.New("adapter: blocked by tapwall firewall")
+
+type Pipeline struct {
+	Writer    *cassette.Writer
+	Causality *causality.Tracker
+	Firewall  *firewall.Engine
+	WarnOut   io.Writer
+
+	warnMu sync.Mutex
+}
+
+type ProcessResult struct {
+	Info     cassette.RecordInfo
+	Blocked  bool
+	Decision firewall.Decision
+	IsNoise  bool
+}
+
+func (p *Pipeline) ProcessFrame(source, op uint16, explicitParent uint64, format detector.Format, meta, payload []byte, noise *detector.NoiseTracker) (ProcessResult, error) {
+	now := time.Now()
+	isNoise := false
+	if noise != nil {
+		isNoise = noise.IsNoise(format, op, payload, now)
+	}
+
+	parentID := uint64(0)
+	if p.Causality != nil {
+		parentID = p.Causality.AssignParent(source, op, explicitParent, isNoise, meta, payload)
+	}
+
+	var dec firewall.Decision
+	if p.Firewall != nil {
+		dec = p.Firewall.Evaluate(firewall.EventContext{
+			Source:  source,
+			Op:      op,
+			IsNoise: isNoise,
+			Meta:    meta,
+			Payload: payload,
+			Now:     now,
+		})
+	}
+
+	flags := (format.AdapterID() << cassette.AdapterShift) | dec.Flags
+	if isNoise {
+		flags |= cassette.FlagNoise
+	}
+	if source == cassette.SourceStdout || source == cassette.SourceStderr || op == cassette.OpHTTPResp {
+		flags |= cassette.FlagDirOut
+	}
+
+	storedPayload := payload
+	if dec.Redacted != nil {
+		storedPayload = dec.Redacted
+	}
+
+	info, err := p.Writer.Append(cassette.EventInput{
+		Flags:    flags,
+		ParentID: parentID,
+		Source:   source,
+		Op:       op,
+		Meta:     meta,
+		Payload:  storedPayload,
+	})
+	if err != nil {
+		return ProcessResult{}, err
+	}
+
+	if p.Causality != nil && dec.Action != firewall.ActionBlock {
+		p.Causality.ObserveRecorded(info.EventID, source, op, isNoise, meta, storedPayload)
+	}
+
+	if len(dec.Findings) > 0 {
+		p.emitAlerts(info, dec)
+	}
+
+	return ProcessResult{
+		Info:     info,
+		Blocked:  dec.Action == firewall.ActionBlock,
+		Decision: dec,
+		IsNoise:  isNoise,
+	}, nil
+}
+
+func (p *Pipeline) emitAlerts(parentInfo cassette.RecordInfo, dec firewall.Decision) {
+	verb := "WARN"
+	if dec.Action == firewall.ActionBlock {
+		verb = "BLOCK"
+	}
+	if p.WarnOut != nil {
+		p.warnMu.Lock()
+		for _, f := range dec.Findings {
+			if f.Match != "" {
+				_, _ = fmt.Fprintf(p.WarnOut, "[tapwall:%s] %s at seq=%d: %s (%s)\n", verb, f.Rule, parentInfo.Seq, f.Reason, f.Match)
+			} else {
+				_, _ = fmt.Fprintf(p.WarnOut, "[tapwall:%s] %s at seq=%d: %s\n", verb, f.Rule, parentInfo.Seq, f.Reason)
+			}
+		}
+		p.warnMu.Unlock()
+	}
+
+	alertPayload, err := json.Marshal(struct {
+		Action   string             `json:"action"`
+		Seq      uint64             `json:"target_seq"`
+		Findings []firewall.Finding `json:"findings"`
+	}{
+		Action:   verb,
+		Seq:      parentInfo.Seq,
+		Findings: dec.Findings,
+	})
+	if err == nil {
+		_, _ = p.Writer.Append(cassette.EventInput{
+			Flags:    dec.Flags,
+			ParentID: parentInfo.EventID,
+			Source:   cassette.SourceRawPipe,
+			Op:       cassette.OpFWAlert,
+			Payload:  alertPayload,
+		})
+	}
+}

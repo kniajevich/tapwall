@@ -1,0 +1,269 @@
+package adapter
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kniajevich/tapwall/internal/cassette"
+	"github.com/kniajevich/tapwall/internal/causality"
+	"github.com/kniajevich/tapwall/internal/detector"
+	"github.com/kniajevich/tapwall/internal/firewall"
+)
+
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	switch os.Getenv("TAPWALL_TEST_MODE") {
+	case "echo_jsonl":
+		_, _ = io.ReadAll(os.Stdin)
+		fmt.Fprintln(os.Stdout, `{"step":1,"status":"ok"}`)
+		fmt.Fprint(os.Stderr, "\x1b[2K\rworking\r")
+		fmt.Fprintln(os.Stdout, `{"step":2,"status":"done"}`)
+		os.Exit(0)
+	case "secret_leak":
+		fmt.Fprintln(os.Stdout, `{"token":"sk-live-1234567890abcdef123456"}`)
+		time.Sleep(2 * time.Second)
+		os.Exit(0)
+	default:
+		os.Exit(1)
+	}
+}
+
+func newTestPipeline(t *testing.T, fwMode firewall.Mode, redact bool) (*Pipeline, *cassette.Writer, *bytes.Buffer, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "adapter.twc")
+	w, err := cassette.Create(path)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	var warnBuf bytes.Buffer
+	p := &Pipeline{
+		Writer:    w,
+		Causality: causality.NewTracker(),
+		Firewall:  firewall.NewEngine(firewall.Config{Mode: fwMode, Redact: redact}),
+		WarnOut:   &warnBuf,
+	}
+	return p, w, &warnBuf, path
+}
+
+func TestRunExec_RecordsStdioAndNoise(t *testing.T) {
+	p, w, _, path := newTestPipeline(t, firewall.ModeWarn, false)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	code, err := RunExec(ctx, ExecConfig{
+		Args:      []string{exe, "-test.run=^TestHelperProcess$"},
+		Env:       []string{"GO_WANT_HELPER_PROCESS=1", "TAPWALL_TEST_MODE=echo_jsonl"},
+		Stdin:     strings.NewReader("start\n"),
+		Stdout:    &outBuf,
+		Stderr:    &errBuf,
+		IdleFlush: 10 * time.Millisecond,
+	}, p)
+	if err != nil || code != 0 {
+		t.Fatalf("RunExec failed: code=%d err=%v", code, err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(outBuf.String(), `"step":2`) {
+		t.Fatalf("missing passthrough stdout: %q", outBuf.String())
+	}
+
+	r, err := cassette.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.Count() < 3 {
+		t.Fatalf("expected at least 3 recorded events, got %d", r.Count())
+	}
+
+	var sawNoise, sawJSONL bool
+	_ = r.Iter(func(rec *cassette.Record) error {
+		if rec.Flags&cassette.FlagNoise != 0 {
+			sawNoise = true
+		}
+		if rec.Op == cassette.OpJSONLMsg {
+			sawJSONL = true
+		}
+		return nil
+	})
+	if !sawNoise || !sawJSONL {
+		t.Fatalf("expected noise=%v and jsonl=%v", sawNoise, sawJSONL)
+	}
+}
+
+func TestRunExec_BlocksOnSecret(t *testing.T) {
+	p, w, warnBuf, path := newTestPipeline(t, firewall.ModeBlock, true)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	code, err := RunExec(ctx, ExecConfig{
+		Args:      []string{exe, "-test.run=^TestHelperProcess$"},
+		Env:       []string{"GO_WANT_HELPER_PROCESS=1", "TAPWALL_TEST_MODE=secret_leak"},
+		Stdout:    io.Discard,
+		Stderr:    io.Discard,
+		IdleFlush: 10 * time.Millisecond,
+	}, p)
+	if !errors.Is(err, ErrBlockedByFirewall) || code == 0 {
+		t.Fatalf("expected ErrBlockedByFirewall, got code=%d err=%v", code, err)
+	}
+	_ = w.Close()
+
+	if !strings.Contains(warnBuf.String(), "FW_SECRET") {
+		t.Fatalf("expected FW_SECRET warning, got %q", warnBuf.String())
+	}
+
+	r, err := cassette.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	rec, err := r.ReadAtSeq(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(rec.Payload, []byte("sk-live-")) {
+		t.Fatalf("cassette payload was not redacted: %s", rec.Payload)
+	}
+	_ = exec.ErrNotFound
+}
+
+func TestHTTPProxy_RecordSSEAndBlockSecretAndLoop(t *testing.T) {
+	upstreamHits := 0
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		if r.URL.Path == "/sse" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"delta\":1}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer up.Close()
+
+	p, w, _, path := newTestPipeline(t, firewall.ModeBlock, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ps, err := StartProxy(ctx, ProxyConfig{ListenAddr: "127.0.0.1:0", Upstream: up.URL}, p)
+	if err != nil {
+		t.Fatalf("StartProxy: %v", err)
+	}
+	defer ps.Close()
+
+	// 1. Secret leak blocked BEFORE reaching upstream.
+	resp, err := http.Post(ps.BaseURL()+"/v1/chat", "application/json", strings.NewReader(`{"key":"sk-live-1234567890abcdef123456"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for secret leak, got %d", resp.StatusCode)
+	}
+	if upstreamHits != 0 {
+		t.Fatalf("secret request should never hit upstream, hits=%d", upstreamHits)
+	}
+
+	// 2. SSE streaming passthrough + recording.
+	sseResp, err := http.Get(ps.BaseURL() + "/sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseBody, _ := io.ReadAll(sseResp.Body)
+	_ = sseResp.Body.Close()
+	if sseResp.StatusCode != http.StatusOK || !strings.Contains(string(sseBody), "[DONE]") {
+		t.Fatalf("unexpected SSE response: status=%d body=%q", sseResp.StatusCode, sseBody)
+	}
+
+	// 3. Loop storm: 5 identical POSTs -> 5th blocked with 429 before upstream.
+	for i := 0; i < 5; i++ {
+		r2, err := http.Post(ps.BaseURL()+"/v1/tool", "application/json", strings.NewReader(`{"tool":"ping"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r2.Body.Close()
+		if i < 4 && r2.StatusCode != http.StatusOK {
+			t.Fatalf("call %d expected 200, got %d", i, r2.StatusCode)
+		}
+		if i == 4 && r2.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("call 4 expected 429 FW_LOOP, got %d", r2.StatusCode)
+		}
+	}
+	if upstreamHits != 5 { // 1 SSE + 4 allowed POSTs
+		t.Fatalf("expected 5 upstream hits, got %d", upstreamHits)
+	}
+
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := cassette.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.Count() < 10 {
+		t.Fatalf("expected >=10 events in proxy cassette, got %d", r.Count())
+	}
+}
+
+func TestRecordStream_RawBinaryFrames(t *testing.T) {
+	p, w, _, path := newTestPipeline(t, firewall.ModeWarn, false)
+	var raw bytes.Buffer
+	for seq := uint32(1); seq <= 3; seq++ {
+		frame := make([]byte, 10)
+		frame[0], frame[1] = 0xAA, 0x55
+		binary.LittleEndian.PutUint16(frame[2:4], 2)
+		binary.LittleEndian.PutUint32(frame[4:8], seq)
+		frame[8], frame[9] = 0x00, byte(seq)
+		raw.Write(frame)
+	}
+
+	if err := RecordStream(context.Background(), &raw, nil, cassette.SourceRawPipe, detector.FormatUnknown, p, 10*time.Millisecond); err != nil {
+		t.Fatalf("RecordStream: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := cassette.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.Count() != 3 {
+		t.Fatalf("expected 3 binary records, got %d", r.Count())
+	}
+	rec, err := r.ReadAtSeq(2)
+	if err != nil || rec.Op != cassette.OpBinFrame {
+		t.Fatalf("expected OpBinFrame at seq 2, got %+v (%v)", rec, err)
+	}
+}
