@@ -167,7 +167,7 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 		t.Fatalf("self diff expected identical, got %+v err=%v", same, err)
 	}
 
-	// Diff A vs B ignores spinner noise and catches step 2 payload change.
+	// Diff A vs B ignores spinner noise (stdout vs stderr pipe flush order may place spinner at seq 2 or 3).
 	diffRes, err := RunDiff(pathA, pathB, DiffOptions{IgnoreNoise: true})
 	if err != nil {
 		t.Fatalf("RunDiff: %v", err)
@@ -175,8 +175,10 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 	if diffRes.Identical || diffRes.ComparedA != 2 || diffRes.ComparedB != 2 || len(diffRes.Diffs) != 1 {
 		t.Fatalf("unexpected diff result: %+v", diffRes)
 	}
-	if diffRes.Diffs[0].Kind != "changed" || diffRes.Diffs[0].SeqA != 3 || diffRes.Diffs[0].SeqB != 2 {
-		t.Fatalf("unexpected diff step: %+v", diffRes.Diffs[0])
+	d := diffRes.Diffs[0]
+	if d.Kind != "changed" || d.SeqB != 2 || (d.SeqA != 2 && d.SeqA != 3) ||
+		!strings.Contains(d.PreviewA, "alpha") || !strings.Contains(d.PreviewB, "beta") {
+		t.Fatalf("unexpected diff step: %+v", d)
 	}
 
 	// Inspect JSON output.
