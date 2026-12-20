@@ -1,5 +1,11 @@
 # tapwall
 
+> **Licensing Notice (Dual Licensing)**
+> This project is source-available under the **PolyForm Noncommercial License 1.0.0**.
+> Commercial use, SaaS hosting, or redistribution in commercial products requires a paid license.
+> **Commercial licensing:** contact kniajevich.
+
+
 Adaptive zero-config replay firewall in a single static binary (no Docker, no DB, no SDKs).
 
 ## Status: v0.1 (WIP — Day 2)
