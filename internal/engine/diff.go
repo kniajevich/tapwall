@@ -66,11 +66,7 @@ func RunDiff(pathA, pathB string, opts DiffOptions) (DiffResult, error) {
 		ComparedB: len(recB),
 	}
 
-	if len(recA)*len(recB) <= 4_000_000 {
-		res.Diffs = computeDiffLCS(recA, recB, opts.StrictBytes)
-	} else {
-		res.Diffs = computeDiffLockstep(recA, recB, opts.StrictBytes)
-	}
+	res.Diffs = computeDiffLCS(recA, recB, opts.StrictBytes)
 	res.Identical = len(res.Diffs) == 0
 	return res, nil
 }
@@ -85,9 +81,126 @@ func recordsEqual(a, b *cassette.Record, strictBytes bool) bool {
 	return true
 }
 
-// computeDiffLCS aligns records via Longest Common Subsequence so insertions or
-// deletions do not trigger false-positive cascading diffs.
+type rawDiffOp struct {
+	kind byte // 'A' or 'B'
+	rec  *cassette.Record
+}
+
+// computeDiffLCS trims matching prefix/suffix in O(N), then runs linear-space
+// Hirschberg LCS (O(M) memory) on arbitrarily large traces with zero cascade.
 func computeDiffLCS(recA, recB []*cassette.Record, strictBytes bool) []DiffStep {
+	n, m := len(recA), len(recB)
+	pref := 0
+	for pref < n && pref < m && recordsEqual(recA[pref], recB[pref], strictBytes) {
+		pref++
+	}
+	suf := 0
+	for suf < n-pref && suf < m-pref && recordsEqual(recA[n-1-suf], recB[m-1-suf], strictBytes) {
+		suf++
+	}
+
+	midA := recA[pref : n-suf]
+	midB := recB[pref : m-suf]
+
+	var raw []rawDiffOp
+	hirschbergRawOps(midA, midB, strictBytes, &raw)
+	return coalesceRawDiffs(raw)
+}
+
+func hirschbergRawOps(a, b []*cassette.Record, strictBytes bool, out *[]rawDiffOp) {
+	if len(a) == 0 {
+		for _, r := range b {
+			*out = append(*out, rawDiffOp{kind: 'B', rec: r})
+		}
+		return
+	}
+	if len(b) == 0 {
+		for _, r := range a {
+			*out = append(*out, rawDiffOp{kind: 'A', rec: r})
+		}
+		return
+	}
+	if len(a) == 1 {
+		for j, rb := range b {
+			if recordsEqual(a[0], rb, strictBytes) {
+				for _, r := range b[:j] {
+					*out = append(*out, rawDiffOp{kind: 'B', rec: r})
+				}
+				for _, r := range b[j+1:] {
+					*out = append(*out, rawDiffOp{kind: 'B', rec: r})
+				}
+				return
+			}
+		}
+		*out = append(*out, rawDiffOp{kind: 'A', rec: a[0]})
+		for _, r := range b {
+			*out = append(*out, rawDiffOp{kind: 'B', rec: r})
+		}
+		return
+	}
+	if len(a)*len(b) <= 250_000 {
+		dpRawOps(a, b, strictBytes, out)
+		return
+	}
+
+	mid := len(a) / 2
+	l1 := lcsLastRow(a[:mid], b, strictBytes)
+	l2 := lcsLastRowRev(a[mid:], b, strictBytes)
+	split := 0
+	best := int32(-1)
+	for k := 0; k <= len(b); k++ {
+		if s := l1[k] + l2[k]; s > best {
+			best = s
+			split = k
+		}
+	}
+	hirschbergRawOps(a[:mid], b[:split], strictBytes, out)
+	hirschbergRawOps(a[mid:], b[split:], strictBytes, out)
+}
+
+func lcsLastRow(a, b []*cassette.Record, strictBytes bool) []int32 {
+	m := len(b)
+	prev := make([]int32, m+1)
+	cur := make([]int32, m+1)
+	for i := 0; i < len(a); i++ {
+		cur[0] = 0
+		ai := a[i]
+		for j := 0; j < m; j++ {
+			if recordsEqual(ai, b[j], strictBytes) {
+				cur[j+1] = prev[j] + 1
+			} else if prev[j+1] >= cur[j] {
+				cur[j+1] = prev[j+1]
+			} else {
+				cur[j+1] = cur[j]
+			}
+		}
+		prev, cur = cur, prev
+	}
+	return prev
+}
+
+func lcsLastRowRev(a, b []*cassette.Record, strictBytes bool) []int32 {
+	n, m := len(a), len(b)
+	prev := make([]int32, m+1)
+	cur := make([]int32, m+1)
+	for i := n - 1; i >= 0; i-- {
+		cur[m] = 0
+		ai := a[i]
+		for j := m - 1; j >= 0; j-- {
+			if recordsEqual(ai, b[j], strictBytes) {
+				cur[j] = prev[j+1] + 1
+			} else if prev[j] >= cur[j+1] {
+				cur[j] = prev[j]
+			} else {
+				cur[j] = cur[j+1]
+			}
+		}
+		prev, cur = cur, prev
+	}
+	return prev
+}
+
+func dpRawOps(recA, recB []*cassette.Record, strictBytes bool, out *[]rawDiffOp) {
 	n, m := len(recA), len(recB)
 	dp := make([]int32, (n+1)*(m+1))
 	stride := m + 1
@@ -103,32 +216,28 @@ func computeDiffLCS(recA, recB []*cassette.Record, strictBytes bool) []DiffStep 
 		}
 	}
 
-	type rawOp struct {
-		kind byte // 'A' or 'B'
-		rec  *cassette.Record
-	}
-	var raw []rawOp
 	i, j := 0, 0
 	for i < n && j < m {
 		if recordsEqual(recA[i], recB[j], strictBytes) {
 			i++
 			j++
 		} else if dp[(i+1)*stride+j] >= dp[i*stride+(j+1)] {
-			raw = append(raw, rawOp{kind: 'A', rec: recA[i]})
+			*out = append(*out, rawDiffOp{kind: 'A', rec: recA[i]})
 			i++
 		} else {
-			raw = append(raw, rawOp{kind: 'B', rec: recB[j]})
+			*out = append(*out, rawDiffOp{kind: 'B', rec: recB[j]})
 			j++
 		}
 	}
 	for ; i < n; i++ {
-		raw = append(raw, rawOp{kind: 'A', rec: recA[i]})
+		*out = append(*out, rawDiffOp{kind: 'A', rec: recA[i]})
 	}
 	for ; j < m; j++ {
-		raw = append(raw, rawOp{kind: 'B', rec: recB[j]})
+		*out = append(*out, rawDiffOp{kind: 'B', rec: recB[j]})
 	}
+}
 
-	// Coalesce adjacent A-then-B mismatches with matching Source into "changed"/"op_mismatch".
+func coalesceRawDiffs(raw []rawDiffOp) []DiffStep {
 	var diffs []DiffStep
 	idx := 0
 	for idx < len(raw) {
@@ -205,69 +314,6 @@ func computeDiffLCS(recA, recB []*cassette.Record, strictBytes bool) []DiffStep 
 			PreviewB: safePreview(b.Payload),
 		})
 		idx++
-	}
-	return diffs
-}
-
-func computeDiffLockstep(recA, recB []*cassette.Record, strictBytes bool) []DiffStep {
-	minLen := len(recA)
-	if len(recB) < minLen {
-		minLen = len(recB)
-	}
-	var diffs []DiffStep
-	for i := 0; i < minLen; i++ {
-		a, b := recA[i], recB[i]
-		if a.Source != b.Source || a.Op != b.Op {
-			diffs = append(diffs, DiffStep{
-				Kind:     "op_mismatch",
-				SeqA:     a.Seq,
-				SeqB:     b.Seq,
-				Source:   a.Source,
-				OpA:      a.Op,
-				OpB:      b.Op,
-				HashA:    shortHash(a.PayloadHash),
-				HashB:    shortHash(b.PayloadHash),
-				PreviewA: safePreview(a.Payload),
-				PreviewB: safePreview(b.Payload),
-			})
-			continue
-		}
-		if !recordsEqual(a, b, strictBytes) {
-			diffs = append(diffs, DiffStep{
-				Kind:     "changed",
-				SeqA:     a.Seq,
-				SeqB:     b.Seq,
-				Source:   a.Source,
-				OpA:      a.Op,
-				OpB:      b.Op,
-				HashA:    shortHash(a.PayloadHash),
-				HashB:    shortHash(b.PayloadHash),
-				PreviewA: safePreview(a.Payload),
-				PreviewB: safePreview(b.Payload),
-			})
-		}
-	}
-	for i := minLen; i < len(recA); i++ {
-		a := recA[i]
-		diffs = append(diffs, DiffStep{
-			Kind:     "only_in_a",
-			SeqA:     a.Seq,
-			Source:   a.Source,
-			OpA:      a.Op,
-			HashA:    shortHash(a.PayloadHash),
-			PreviewA: safePreview(a.Payload),
-		})
-	}
-	for i := minLen; i < len(recB); i++ {
-		b := recB[i]
-		diffs = append(diffs, DiffStep{
-			Kind:     "only_in_b",
-			SeqB:     b.Seq,
-			Source:   b.Source,
-			OpB:      b.Op,
-			HashB:    shortHash(b.PayloadHash),
-			PreviewB: safePreview(b.Payload),
-		})
 	}
 	return diffs
 }

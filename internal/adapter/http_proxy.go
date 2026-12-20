@@ -223,23 +223,32 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 		headersSent = true
 	}
 
+	// Bound upstream SSE reader memory to 16 MiB + 1 even if stream omits newlines.
+	limitedBody := io.LimitReader(resp.Body, int64(maxProxyBodyBytes)+1)
+	br := bufio.NewReader(limitedBody)
+
 	var buf bytes.Buffer
+	rawReadBytes := 0
 	var blockedDec *firewall.Decision
 	var warnFindings []firewall.Finding
 	var warnFlags uint32
-	br := bufio.NewReader(resp.Body)
 
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
-			if buf.Len()+len(line) > maxProxyBodyBytes {
+			rawReadBytes += len(line)
+			if rawReadBytes > maxProxyBodyBytes {
 				if !headersSent {
 					writeJSONError(w, http.StatusBadGateway, "tapwall: upstream SSE response exceeds 16 MiB limit", nil)
 				} else {
-					_, _ = w.Write([]byte("\nevent: tapwall_error\ndata: {\"error\":\"response exceeded 16 MiB limit\"}\n\n"))
+					sseLimit := []byte("\nevent: tapwall_error\ndata: {\"error\":\"response exceeded 16 MiB limit\"}\n\n")
+					_, _ = w.Write(sseLimit)
 					if fl != nil {
 						fl.Flush()
 					}
+					buf.Write(sseLimit)
+					rawResp := formatRawResponse(resp.StatusCode, resp.Header, buf.Bytes())
+					_, _ = ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, nil)
 				}
 				return
 			}
@@ -254,9 +263,13 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 				})
 				if dec.Redacted != nil {
 					casLine = dec.Redacted
+					warnFlags |= cassette.FlagRedacted
 				}
 				if dec.Action == firewall.ActionBlock {
-					blockedDec = &dec
+					decCopy := dec
+					// Per-line redaction was applied into casLine; never overwrite full HTTP rawResp with a single line.
+					decCopy.Redacted = nil
+					blockedDec = &decCopy
 					if dec.Redacted != nil {
 						buf.Write(casLine)
 					}
@@ -280,13 +293,21 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 		}
 	}
 
-	rawResp := formatRawResponse(resp.StatusCode, resp.Header, buf.Bytes())
 	if blockedDec != nil {
-		_, _ = ps.pipeline.RecordDecision(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, *blockedDec)
 		if !headersSent {
-			writeJSONError(w, http.StatusBadGateway, "upstream SSE response blocked by tapwall firewall", blockedDec.Findings)
+			errBody := marshalJSONError("upstream SSE response blocked by tapwall firewall", blockedDec.Findings)
+			errHdr := http.Header{"Content-Type": []string{"application/json"}}
+			rawResp := formatRawResponse(http.StatusBadGateway, errHdr, errBody)
+			_, _ = ps.pipeline.RecordDecision(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, *blockedDec)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write(errBody)
 		} else {
-			_, _ = w.Write([]byte("event: tapwall_error\ndata: {\"error\":\"blocked by tapwall firewall\"}\n\n"))
+			sseErr := []byte("event: tapwall_error\ndata: {\"error\":\"blocked by tapwall firewall\"}\n\n")
+			buf.Write(sseErr)
+			rawResp := formatRawResponse(resp.StatusCode, resp.Header, buf.Bytes())
+			_, _ = ps.pipeline.RecordDecision(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, *blockedDec)
+			_, _ = w.Write(sseErr)
 			if fl != nil {
 				fl.Flush()
 			}
@@ -297,6 +318,7 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 	if !headersSent {
 		sendHeaders()
 	}
+	rawResp := formatRawResponse(resp.StatusCode, resp.Header, buf.Bytes())
 	if len(warnFindings) > 0 {
 		_, _ = ps.pipeline.RecordDecision(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, firewall.Decision{
 			Action:   firewall.ActionWarn,
@@ -402,14 +424,19 @@ func singleJoiningSlash(a, b string) string {
 	}
 }
 
-func writeJSONError(w http.ResponseWriter, status int, msg string, findings []firewall.Finding) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(struct {
+func marshalJSONError(msg string, findings []firewall.Finding) []byte {
+	b, _ := json.Marshal(struct {
 		Error    string             `json:"error"`
 		Findings []firewall.Finding `json:"findings,omitempty"`
 	}{
 		Error:    msg,
 		Findings: findings,
 	})
+	return append(b, '\n')
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string, findings []firewall.Finding) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(marshalJSONError(msg, findings))
 }

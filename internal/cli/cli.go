@@ -19,7 +19,7 @@ import (
 	"github.com/kniajevich/tapwall/internal/firewall"
 )
 
-const Version = "0.1.1"
+const Version = "0.1.2"
 
 func Run(args []string) int {
 	if len(args) == 0 {

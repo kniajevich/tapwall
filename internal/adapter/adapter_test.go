@@ -255,10 +255,41 @@ func TestHTTPProxy_RecordSSEAndBlockSecretAndLoop(t *testing.T) {
 	if r.Count() < 10 {
 		t.Fatalf("expected >=10 events in proxy cassette, got %d", r.Count())
 	}
+
+	// Verify /sse-leak recorded HTTP_RESP preserves full HTTP headers, redacted body, and tapwall_error.
+	var foundBlockedSSE bool
+	_ = r.Iter(func(rec *cassette.Record) error {
+		if rec.Op == cassette.OpHTTPResp && rec.Flags&cassette.FlagFWBlock != 0 {
+			foundBlockedSSE = true
+			s := string(rec.Payload)
+			if !strings.HasPrefix(s, "HTTP/1.1 200 OK\r\n") {
+				t.Fatalf("blocked SSE cassette record lost HTTP headers: %q", s)
+			}
+			if !strings.Contains(s, `"delta":"safe"`) || !strings.Contains(s, "[REDACTED]") || !strings.Contains(s, "tapwall_error") {
+				t.Fatalf("blocked SSE cassette record missing expected body/redaction/error: %q", s)
+			}
+			if strings.Contains(s, "sk-live-") {
+				t.Fatalf("blocked SSE cassette record leaked secret: %q", s)
+			}
+		}
+		return nil
+	})
+	if !foundBlockedSSE {
+		t.Fatalf("did not find FlagFWBlock OpHTTPResp for /sse-leak in cassette")
+	}
 }
 
-func TestHTTPProxy_RejectsOver16MiBBodyWith413(t *testing.T) {
+func TestHTTPProxy_RejectsOver16MiBBodyAndNoNewlineSSE(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/big-sse" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			chunk := bytes.Repeat([]byte("X"), 1024*1024)
+			for i := 0; i < 17; i++ {
+				_, _ = w.Write(chunk) // 17 MiB with zero newlines
+			}
+			return
+		}
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer up.Close()
@@ -274,6 +305,7 @@ func TestHTTPProxy_RejectsOver16MiBBodyWith413(t *testing.T) {
 	}
 	defer ps.Close()
 
+	// 1. Oversized request body -> 413.
 	oversized := bytes.NewReader(bytes.Repeat([]byte("A"), maxProxyBodyBytes+64))
 	resp, err := http.Post(ps.BaseURL()+"/upload", "application/octet-stream", oversized)
 	if err != nil {
@@ -282,6 +314,16 @@ func TestHTTPProxy_RejectsOver16MiBBodyWith413(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 for >16MiB body, got %d", resp.StatusCode)
+	}
+
+	// 2. >16 MiB SSE stream with zero newlines -> bounded and rejected with 502.
+	sseBig, err := http.Get(ps.BaseURL() + "/big-sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sseBig.Body.Close()
+	if sseBig.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 for >16MiB no-newline SSE, got %d", sseBig.StatusCode)
 	}
 }
 

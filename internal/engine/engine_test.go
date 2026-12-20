@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kniajevich/tapwall/internal/cassette"
 	"github.com/kniajevich/tapwall/internal/firewall"
 )
 
@@ -270,5 +272,51 @@ func TestE2E_StrictReplayDiffAndInspect(t *testing.T) {
 	var parsed InspectOutput
 	if err := json.Unmarshal(inspBuf.Bytes(), &parsed); err != nil || parsed.Version != "1.0" || parsed.Records < 3 || int(parsed.Records) != len(parsed.Timeline) {
 		t.Fatalf("invalid inspect json: err=%v out=%s", err, inspBuf.String())
+	}
+}
+
+func TestRunDiff_LargeHirschbergOver4MProduct(t *testing.T) {
+	const n = 2500 // 2500 * 2501 = 6,252,500 > 4M cells
+	mkRec := func(seq uint64, s string) *cassette.Record {
+		p := []byte(s)
+		return &cassette.Record{
+			RecordHeader: cassette.RecordHeader{
+				Seq:         seq,
+				Source:      cassette.SourceStdout,
+				Op:          cassette.OpIOChunk,
+				PayloadLen:  uint32(len(p)),
+				PayloadHash: sha256.Sum256(p),
+			},
+			Payload: p,
+		}
+	}
+
+	recA := make([]*cassette.Record, 0, n)
+	recB := make([]*cassette.Record, 0, n+1)
+	for i := 0; i < n; i++ {
+		s := fmt.Sprintf("item-%d", i)
+		if i == 0 {
+			recA = append(recA, mkRec(uint64(i+1), "start-A"))
+			recB = append(recB, mkRec(uint64(i+1), "start-B"))
+			continue
+		}
+		if i == n-1 {
+			recA = append(recA, mkRec(uint64(i+1), "end-A"))
+			recB = append(recB, mkRec(uint64(len(recB)+1), "end-B"))
+			continue
+		}
+		recA = append(recA, mkRec(uint64(i+1), s))
+		if i == n/2 {
+			recB = append(recB, mkRec(uint64(len(recB)+1), "inserted-middle"))
+		}
+		recB = append(recB, mkRec(uint64(len(recB)+1), s))
+	}
+
+	diffs := computeDiffLCS(recA, recB, false)
+	if len(diffs) != 3 {
+		t.Fatalf("expected exactly 3 isolated diffs (start, middle insert, end), got %d: %+v", len(diffs), diffs)
+	}
+	if diffs[0].Kind != "changed" || diffs[1].Kind != "only_in_b" || diffs[2].Kind != "changed" {
+		t.Fatalf("unexpected diff kinds: %+v", diffs)
 	}
 }
