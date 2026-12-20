@@ -10,13 +10,25 @@ import (
 )
 
 func TestPricingAndUsageExtraction(t *testing.T) {
-	r := LookupRate("gpt-5.4", 0, 0)
-	if r.InputNanoPerTok != 2500 || r.OutputNanoPerTok != 15000 {
-		t.Fatalf("unexpected gpt-5.4 rate: %+v", r)
+	rAstra := LookupRate("gpt-6.3-astra", 0, 0)
+	if rAstra.InputNanoPerTok != 8000 || rAstra.OutputNanoPerTok != 40000 {
+		t.Fatalf("unexpected gpt-6.3-astra rate: %+v", rAstra)
 	}
-	rc := LookupRate("claude-sonnet-5-5-20261007", 0, 0)
+	rLuna := LookupRate("gpt-6-luna", 0, 0)
+	if rLuna.InputNanoPerTok != 100 || rLuna.OutputNanoPerTok != 500 {
+		t.Fatalf("unexpected gpt-6-luna rate: %+v", rLuna)
+	}
+	rMythos := LookupRate("claude-mythos-5-2", 0, 0)
+	if rMythos.InputNanoPerTok != 8000 || rMythos.OutputNanoPerTok != 40000 || rMythos.CachedNanoPerTok != 200 {
+		t.Fatalf("unexpected claude-mythos-5-2 rate: %+v", rMythos)
+	}
+	rGem := LookupRate("gemini-4-carbon", 0, 0)
+	if rGem.InputNanoPerTok != 4000 || rGem.OutputNanoPerTok != 20000 {
+		t.Fatalf("unexpected gemini-4-carbon rate: %+v", rGem)
+	}
+	rc := LookupRate("claude-sonnet-5-5-20260928", 0, 0)
 	if rc.InputNanoPerTok != 2000 || rc.OutputNanoPerTok != 10000 {
-		t.Fatalf("unexpected claude-sonnet-5 rate: %+v", rc)
+		t.Fatalf("unexpected claude-sonnet-5-5 rate: %+v", rc)
 	}
 	rCustom := LookupRate("local-llama", 0.5, 1.5)
 	if rCustom.InputNanoPerTok != 500 || rCustom.OutputNanoPerTok != 1500 {
@@ -87,7 +99,7 @@ func TestLimiter_MaxCallsAndConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			body := []byte(fmt.Sprintf(`{"model":"gpt-4.1-nano","q":%d}`, id))
+			body := []byte(fmt.Sprintf(`{"model":"gpt-6-luna","q":%d}`, id))
 			for i := 0; i < 25; i++ {
 				res, err := lim2.CheckRequest(body)
 				if err != nil {

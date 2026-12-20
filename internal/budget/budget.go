@@ -16,46 +16,73 @@ const NanoPerDollar int64 = 1_000_000_000
 var ErrBudgetExceeded = errors.New("budget: spend cap or call limit exceeded")
 
 type ModelRate struct {
-	Name              string
-	InputNanoPerTok   int64
-	OutputNanoPerTok  int64
-	CachedNanoPerTok  int64
+	Name             string
+	InputNanoPerTok  int64
+	OutputNanoPerTok int64
+	CachedNanoPerTok int64
 }
 
-// Built-in 2026 pricing registry ($ per 1M tokens -> 1 USD/1M = 1,000 nanoUSD/token).
+// Built-in December 2026 pricing registry ($ per 1M tokens -> 1 USD/1M = 1,000 nanoUSD/token).
 // Ordered from most specific prefix to least specific.
 var builtinRates = []ModelRate{
-	// OpenAI GPT-5 / GPT-4.1 / GPT-4o / o-series
+	// OpenAI GPT-6 / GPT-5 / o-series
+	{Name: "gpt-6.3-astra", InputNanoPerTok: 8000, OutputNanoPerTok: 40000, CachedNanoPerTok: 400},
+	{Name: "gpt-6.2-astra", InputNanoPerTok: 8000, OutputNanoPerTok: 40000, CachedNanoPerTok: 400},
+	{Name: "gpt-6-astra", InputNanoPerTok: 10000, OutputNanoPerTok: 50000, CachedNanoPerTok: 1000},
+	{Name: "gpt-6.2-sol", InputNanoPerTok: 2000, OutputNanoPerTok: 10000, CachedNanoPerTok: 100},
+	{Name: "gpt-6.1-sol", InputNanoPerTok: 2000, OutputNanoPerTok: 10000, CachedNanoPerTok: 100},
+	{Name: "gpt-6-sol", InputNanoPerTok: 2000, OutputNanoPerTok: 10000, CachedNanoPerTok: 100},
+	{Name: "gpt-6.1-terra", InputNanoPerTok: 1000, OutputNanoPerTok: 5000, CachedNanoPerTok: 50},
+	{Name: "gpt-6-terra", InputNanoPerTok: 1000, OutputNanoPerTok: 5000, CachedNanoPerTok: 50},
+	{Name: "gpt-6-luna", InputNanoPerTok: 100, OutputNanoPerTok: 500, CachedNanoPerTok: 10},
+	{Name: "gpt-5.6-cyber", InputNanoPerTok: 12500, OutputNanoPerTok: 75000, CachedNanoPerTok: 1250},
+	{Name: "gpt-5.6-sol", InputNanoPerTok: 4000, OutputNanoPerTok: 20000, CachedNanoPerTok: 400},
+	{Name: "gpt-5.6-terra", InputNanoPerTok: 2000, OutputNanoPerTok: 12000, CachedNanoPerTok: 200},
+	{Name: "gpt-5.6-luna", InputNanoPerTok: 200, OutputNanoPerTok: 1200, CachedNanoPerTok: 20},
 	{Name: "gpt-5.5-pro", InputNanoPerTok: 5000, OutputNanoPerTok: 30000, CachedNanoPerTok: 500},
-	{Name: "gpt-5.5", InputNanoPerTok: 5000, OutputNanoPerTok: 30000, CachedNanoPerTok: 500},
+	{Name: "gpt-5.5", InputNanoPerTok: 3000, OutputNanoPerTok: 20000, CachedNanoPerTok: 300},
+	{Name: "gpt-5.4-mini", InputNanoPerTok: 750, OutputNanoPerTok: 4500, CachedNanoPerTok: 75},
 	{Name: "gpt-5.4", InputNanoPerTok: 2500, OutputNanoPerTok: 15000, CachedNanoPerTok: 250},
+	{Name: "gpt-5.3-codex", InputNanoPerTok: 1750, OutputNanoPerTok: 14000, CachedNanoPerTok: 175},
 	{Name: "gpt-5.1", InputNanoPerTok: 1250, OutputNanoPerTok: 10000, CachedNanoPerTok: 125},
 	{Name: "gpt-5-nano", InputNanoPerTok: 50, OutputNanoPerTok: 400, CachedNanoPerTok: 5},
 	{Name: "gpt-5-mini", InputNanoPerTok: 250, OutputNanoPerTok: 2000, CachedNanoPerTok: 25},
 	{Name: "gpt-5", InputNanoPerTok: 1250, OutputNanoPerTok: 10000, CachedNanoPerTok: 125},
-	{Name: "gpt-4.1-nano", InputNanoPerTok: 100, OutputNanoPerTok: 400, CachedNanoPerTok: 25},
 	{Name: "gpt-4.1-mini", InputNanoPerTok: 400, OutputNanoPerTok: 1600, CachedNanoPerTok: 100},
 	{Name: "gpt-4.1", InputNanoPerTok: 2000, OutputNanoPerTok: 8000, CachedNanoPerTok: 500},
 	{Name: "gpt-4o-mini", InputNanoPerTok: 150, OutputNanoPerTok: 600, CachedNanoPerTok: 75},
 	{Name: "gpt-4o", InputNanoPerTok: 2500, OutputNanoPerTok: 10000, CachedNanoPerTok: 1250},
 	{Name: "o3-pro", InputNanoPerTok: 20000, OutputNanoPerTok: 80000, CachedNanoPerTok: 5000},
-	{Name: "o3-mini", InputNanoPerTok: 1100, OutputNanoPerTok: 4400, CachedNanoPerTok: 550},
-	{Name: "o4-mini", InputNanoPerTok: 1100, OutputNanoPerTok: 4400, CachedNanoPerTok: 275},
 	{Name: "o3", InputNanoPerTok: 2000, OutputNanoPerTok: 8000, CachedNanoPerTok: 500},
-	// Anthropic Claude
+	// Anthropic Claude (Fable / Mythos / Opus / Sonnet / Haiku)
 	{Name: "claude-fable-5-2", InputNanoPerTok: 8000, OutputNanoPerTok: 40000, CachedNanoPerTok: 200},
+	{Name: "claude-fable-5-1", InputNanoPerTok: 10000, OutputNanoPerTok: 50000, CachedNanoPerTok: 250},
 	{Name: "claude-fable-5", InputNanoPerTok: 10000, OutputNanoPerTok: 50000, CachedNanoPerTok: 250},
+	{Name: "claude-mythos-5-2", InputNanoPerTok: 8000, OutputNanoPerTok: 40000, CachedNanoPerTok: 200},
+	{Name: "claude-mythos-5-1", InputNanoPerTok: 10000, OutputNanoPerTok: 50000, CachedNanoPerTok: 250},
 	{Name: "claude-opus-5-5", InputNanoPerTok: 4000, OutputNanoPerTok: 20000, CachedNanoPerTok: 200},
 	{Name: "claude-opus-5", InputNanoPerTok: 5000, OutputNanoPerTok: 25000, CachedNanoPerTok: 500},
 	{Name: "claude-opus-4", InputNanoPerTok: 15000, OutputNanoPerTok: 75000, CachedNanoPerTok: 1500},
+	{Name: "claude-sonnet-5-5", InputNanoPerTok: 2000, OutputNanoPerTok: 10000, CachedNanoPerTok: 100},
 	{Name: "claude-sonnet-5", InputNanoPerTok: 2000, OutputNanoPerTok: 10000, CachedNanoPerTok: 100},
 	{Name: "claude-sonnet-4", InputNanoPerTok: 3000, OutputNanoPerTok: 15000, CachedNanoPerTok: 300},
+	{Name: "claude-haiku-5-5", InputNanoPerTok: 100, OutputNanoPerTok: 500, CachedNanoPerTok: 10},
 	{Name: "claude-haiku-5", InputNanoPerTok: 100, OutputNanoPerTok: 500, CachedNanoPerTok: 10},
 	{Name: "claude-haiku-4", InputNanoPerTok: 1000, OutputNanoPerTok: 5000, CachedNanoPerTok: 100},
-	{Name: "claude-3-5-haiku", InputNanoPerTok: 800, OutputNanoPerTok: 4000, CachedNanoPerTok: 80},
-	// Google Gemini & DeepSeek
-	{Name: "gemini-2.5-flash", InputNanoPerTok: 150, OutputNanoPerTok: 600, CachedNanoPerTok: 38},
+	// Google Gemini 4 / 3.x / 2.5
+	{Name: "gemini-4-carbon", InputNanoPerTok: 4000, OutputNanoPerTok: 20000, CachedNanoPerTok: 200},
+	{Name: "gemini-4-argon", InputNanoPerTok: 4000, OutputNanoPerTok: 20000, CachedNanoPerTok: 200},
+	{Name: "gemini-4-neon", InputNanoPerTok: 3000, OutputNanoPerTok: 15000, CachedNanoPerTok: 150},
+	{Name: "gemini-4-hydrogen", InputNanoPerTok: 1500, OutputNanoPerTok: 7500, CachedNanoPerTok: 75},
+	{Name: "gemini-3.8-flash", InputNanoPerTok: 750, OutputNanoPerTok: 3750, CachedNanoPerTok: 75},
+	{Name: "gemini-3.6-flash", InputNanoPerTok: 750, OutputNanoPerTok: 3750, CachedNanoPerTok: 75},
+	{Name: "gemini-3.5-flash-lite", InputNanoPerTok: 300, OutputNanoPerTok: 2500, CachedNanoPerTok: 30},
+	{Name: "gemini-3.5-flash", InputNanoPerTok: 1500, OutputNanoPerTok: 9000, CachedNanoPerTok: 150},
+	{Name: "gemini-3.1-pro", InputNanoPerTok: 2000, OutputNanoPerTok: 12000, CachedNanoPerTok: 200},
+	{Name: "gemini-3.1-flash-lite", InputNanoPerTok: 250, OutputNanoPerTok: 1500, CachedNanoPerTok: 25},
 	{Name: "gemini-2.5-pro", InputNanoPerTok: 1250, OutputNanoPerTok: 10000, CachedNanoPerTok: 312},
+	{Name: "gemini-2.5-flash", InputNanoPerTok: 150, OutputNanoPerTok: 600, CachedNanoPerTok: 38},
+	// DeepSeek
 	{Name: "deepseek-reasoner", InputNanoPerTok: 550, OutputNanoPerTok: 2190, CachedNanoPerTok: 140},
 	{Name: "deepseek-chat", InputNanoPerTok: 270, OutputNanoPerTok: 1100, CachedNanoPerTok: 70},
 }
@@ -288,7 +315,6 @@ func (l *Limiter) Commit(res Reservation, respBody []byte) {
 		}
 	}
 
-	// Handle OpenAI cached_tokens (subset of prompt_tokens) cleanly.
 	nonCachedIn := inTok - cachedTok
 	if nonCachedIn < 0 {
 		nonCachedIn = 0
@@ -351,7 +377,6 @@ func ExtractUsageFromBody(body []byte) (inTok, outTok, cachedTok int64, ok bool)
 		return parseUsageJSON(trimmed)
 	}
 
-	// SSE stream: scan data: {...} lines and aggregate max/latest usage (Anthropic splits start/delta).
 	sc := bufio.NewScanner(bytes.NewReader(trimmed))
 	sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
 	var found bool
@@ -419,7 +444,7 @@ func parseUsageJSON(raw []byte) (inTok, outTok, cachedTok int64, ok bool) {
 		}
 		if doc.Usage.CacheReadInputTokens > 0 {
 			cached = doc.Usage.CacheReadInputTokens
-			in += cached // Anthropic input_tokens excludes cache reads; unify on total prompt
+			in += cached
 		}
 		if in > 0 || out > 0 {
 			return in, out, cached, true
