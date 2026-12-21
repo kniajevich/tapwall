@@ -77,7 +77,8 @@ func (p *Pipeline) ProcessFrame(source, op uint16, explicitParent uint64, format
 	return p.recordWithDecision(source, op, parentID, isNoise, format, meta, payload, dec)
 }
 
-// shouldCountNonHTTPCall ensures --max-calls counts only requests/invocations, never responses, notifications, or stderr.
+// shouldCountNonHTTPCall counts only recognizable requests/invocations:
+// JSON-RPC requests (method + id), binary frames, or explicit stdin prompts.
 func shouldCountNonHTTPCall(source, op uint16, payload []byte) bool {
 	if source == cassette.SourceStderr || op == cassette.OpFWAlert {
 		return false
@@ -93,8 +94,12 @@ func shouldCountNonHTTPCall(source, op uint16, payload []byte) bool {
 				return msg.Method != "" && msg.ID != nil
 			}
 		}
+		return false
 	}
-	return source == cassette.SourceStdin || source == cassette.SourceRawPipe
+	if op == cassette.OpBinFrame {
+		return source == cassette.SourceStdin || source == cassette.SourceRawPipe
+	}
+	return source == cassette.SourceStdin
 }
 
 // RecordDecision writes an already-evaluated event and emits its firewall alerts.

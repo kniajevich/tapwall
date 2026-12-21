@@ -311,7 +311,7 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 				return
 			}
 
-			if ps.pipeline != nil && ps.pipeline.Budget != nil && ps.pipeline.Budget.CheckStreamDelta(res, rawReadBytes) {
+			if ps.pipeline != nil && ps.pipeline.Budget != nil && ps.pipeline.Budget.CheckStreamDelta(&res, rawReadBytes) {
 				budgetAborted = true
 				break
 			}

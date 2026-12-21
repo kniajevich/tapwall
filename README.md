@@ -3,7 +3,7 @@
 **Adaptive zero-config LLM spend-cap & replay firewall** — a single static binary with **no Docker, no databases, no mandatory SDKs, and zero external Go dependencies**.
 
 Wrap any AI agent, **MCP (`stdio` JSON-RPC) server**, CLI process, or HTTP/JSONL API stream to:
-1. **Guard LLM spend (`--cap 5.00`)**: integer token metering for December 2026 OpenAI (`GPT-6 Astra/Sol/Terra/Luna`, `GPT-5.x`, `GPT-4.1`), Anthropic (`Claude Fable/Mythos/Opus/Sonnet/Haiku`), Gemini `4/3.x`, and DeepSeek models, `402` pre-flight cutoff, and **mid-stream SSE abort**.
+1. **Guard LLM spend (`--cap 5.00`)**: integer token metering for December 2026 OpenAI (`GPT-6 Astra/Sol/Terra/Luna`, `GPT-5.x`, `GPT-4.1`), Anthropic (`Claude Fable/Mythos/Opus/Sonnet/Haiku`), Gemini `4/3.x` (`usageMetadata`), and DeepSeek models, `402` pre-flight cutoff, and **mid-stream SSE abort**.
 2. **Audit live** with 4 zero-config heuristic rules (`FW_LOOP`, `FW_SECRET`, `FW_DRIFT`, `FW_DANGER`).
 3. **Record** into a crash-safe, single-file `.twc` cassette (CRC32C Castagnoli, O(1) seq seek, O(log N) time seek).
 4. **Replay** byte-exact (`strict`) or offline-mocked (`mock` for both HTTP APIs and **MCP/JSON-RPC stdio servers**), and **diff** runs via linear-space Hirschberg LCS alignment.
@@ -22,14 +22,15 @@ Or download a prebuilt static binary (`linux`, `darwin`, `android-arm64`) from [
 
 ## 1-Command Spend-Cap Guard (`tapwall guard`)
 
-Put a `$5.00` spend cap + loop detector + secret redactor in front of any OpenAI/Anthropic agent with zero code changes:
+Put a `$5.00` spend cap + loop detector + secret redactor in front of any OpenAI/Anthropic/Gemini agent with zero code changes:
 
 ```bash
 tapwall guard --cap 5.00 --max-calls 100 --listen 127.0.0.1:8787 --upstream https://api.openai.com \
   -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
 ```
 
-- Warns at **80%** of cap and blocks subsequent requests with **`402 Payment Required`** (avoiding SDK `429` retry loops) once cumulative spend hits `--cap`.
+- Warns at **80%** of cap and blocks subsequent requests with **`402 Payment Required`** (avoiding SDK `429` retry loops) once cumulative + reserved spend hits `--cap`.
+- Reserves worst-case output tokens upfront when `max_tokens`/`max_completion_tokens`/`maxOutputTokens` is specified, and dynamically reserves accumulated output across concurrent SSE streams.
 - Auto-injects `stream_options.include_usage=true` on `/chat/completions` and aborts runaway SSE streams mid-flight.
 - Warns explicitly if an unknown model falls back to default pricing (`$2.50/$10.00` per 1M); pass `--price-in` / `--price-out` for custom/local models.
 - Exposes `X-Tapwall-Spent-USD` on completed responses (`X-Tapwall-Spent-Before-USD` on SSE streams) and `X-Tapwall-Cap-USD`.
@@ -113,7 +114,7 @@ tapwall repair crashed.twc
 ## Security Model & Limitations
 
 - **Local dev/test guardrail:** `tapwall` uses deterministic heuristics, regex/entropy checks, and local token metering to catch accidental leaks, runaway loops, and runaway API bills. It is **not** an OS sandbox, chroot, or standalone perimeter security boundary.
-- **Spend cap accuracy:** Token usage is metered from provider response `usage` fields (non-streaming) or byte-estimated mid-stream (SSE). An already-in-flight non-streaming completion can overshoot `--cap` by at most one response before the pre-flight check blocks subsequent calls; unknown models fall back to `$2.50/$10.00` per 1M tokens with an explicit stderr warning unless `--price-in`/`--price-out` are set.
+- **Spend cap concurrency & accuracy:** Token usage is metered from provider `usage` / `usageMetadata` fields (non-streaming & SSE) or byte-estimated mid-stream. When `max_tokens`/`max_completion_tokens`/`maxOutputTokens` is specified, worst-case output is reserved pre-flight; parallel SSE streams dynamically reserve accumulated output in shared state. Concurrent non-streaming requests *without* `max_tokens` can still overshoot `--cap` before their responses complete. Unknown models fall back to `$2.50/$10.00` per 1M tokens with an explicit stderr warning unless `--price-in`/`--price-out` are set.
 - **Loopback proxy by default:** Keep `--listen` bound to loopback (`127.0.0.1:8787`). Do **not** expose the proxy directly to untrusted networks without external authentication and TLS termination.
 - **HTTP body limit:** Proxy requests and responses are bounded at `16 MiB` (oversized payloads fail explicitly with `413` / `502` rather than truncating silently).
 - **No TLS MITM:** HTTP capture operates as a local HTTP reverse proxy (`BASE_URL` / `TAPWALL_PROXY_URL`) rather than installing a root CA certificate.

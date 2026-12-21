@@ -141,6 +141,7 @@ type Config struct {
 type Status struct {
 	Calls          uint64
 	SpentNano      int64
+	ReservedNano   int64
 	CapNano        int64
 	MaxCalls       uint64
 	Tripped        bool
@@ -157,11 +158,13 @@ func (s Status) CapUSD() float64 {
 }
 
 type Reservation struct {
-	active      bool
-	model       string
-	rate        ModelRate
-	estInTokens int64
-	estInNano   int64
+	active        bool
+	model         string
+	rate          ModelRate
+	estInTokens   int64
+	estInNano     int64
+	reservedOut   int64 // worst-case output reserve when max_tokens is specified
+	streamOutNano int64 // incremental SSE output reserve above reservedOut
 }
 
 type Limiter struct {
@@ -211,6 +214,7 @@ func (l *Limiter) Status() Status {
 	return Status{
 		Calls:          l.calls,
 		SpentNano:      l.spentNano,
+		ReservedNano:   l.reservedNano,
 		CapNano:        l.capNano,
 		MaxCalls:       l.cfg.MaxCalls,
 		Tripped:        l.tripped,
@@ -241,13 +245,18 @@ func (l *Limiter) CheckRequest(reqBody []byte) (Reservation, error) {
 	if l == nil {
 		return Reservation{}, nil
 	}
-	model := ExtractModelFromRequest(reqBody)
+	model, maxOut := ExtractRequestMeta(reqBody)
 	rate, isFallback := LookupRate(model, l.cfg.PriceInUSD, l.cfg.PriceOutUSD)
 	estInTokens := int64(len(reqBody)) / 4
 	if len(reqBody) > 0 && estInTokens < 1 {
 		estInTokens = 1
 	}
 	estInNano := estInTokens * rate.InputNanoPerTok
+	var reservedOut int64
+	if maxOut > 0 {
+		reservedOut = maxOut * rate.OutputNanoPerTok
+	}
+	totalRes := estInNano + reservedOut
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -273,11 +282,11 @@ func (l *Limiter) CheckRequest(reqBody []byte) (Reservation, error) {
 		return Reservation{}, fmt.Errorf("%w: %s", ErrBudgetExceeded, l.tripReason)
 	}
 	if l.capNano > 0 {
-		if l.spentNano >= l.capNano || (l.spentNano+l.reservedNano+estInNano > l.capNano) {
+		if l.spentNano >= l.capNano || (l.spentNano+l.reservedNano+totalRes > l.capNano) {
 			l.tripped = true
-			l.tripReason = fmt.Sprintf("spend cap reached (spent=$%.4f + est=$%.4f > cap=$%.4f)",
+			l.tripReason = fmt.Sprintf("spend cap reached (spent=$%.4f + reserved=$%.4f > cap=$%.4f)",
 				float64(l.spentNano)/float64(NanoPerDollar),
-				float64(l.reservedNano+estInNano)/float64(NanoPerDollar),
+				float64(l.reservedNano+totalRes)/float64(NanoPerDollar),
 				float64(l.capNano)/float64(NanoPerDollar))
 			l.warnLocked("[tapwall:BUDGET] STOP-COCK TRIPPED: %s\n", l.tripReason)
 			return Reservation{}, fmt.Errorf("%w: %s", ErrBudgetExceeded, l.tripReason)
@@ -285,28 +294,38 @@ func (l *Limiter) CheckRequest(reqBody []byte) (Reservation, error) {
 	}
 
 	l.calls++
-	l.reservedNano += estInNano
+	l.reservedNano += totalRes
 	return Reservation{
 		active:      true,
 		model:       model,
 		rate:        rate,
 		estInTokens: estInTokens,
 		estInNano:   estInNano,
+		reservedOut: reservedOut,
 	}, nil
 }
 
-// CheckStreamDelta checks if an ongoing SSE response has exceeded the spend cap.
-// Returns true if the stream must be aborted immediately.
-func (l *Limiter) CheckStreamDelta(res Reservation, outputBytes int) bool {
-	if l == nil || !res.active || l.capNano <= 0 {
+// CheckStreamDelta dynamically reserves accumulated SSE output in shared reservedNano
+// so concurrent streams observe each other's in-flight output and abort if cap is exceeded.
+func (l *Limiter) CheckStreamDelta(res *Reservation, outputBytes int) bool {
+	if l == nil || res == nil || !res.active || l.capNano <= 0 {
 		return false
 	}
 	estOutTokens := int64(outputBytes) / 4
-	estOutNano := estOutTokens * res.rate.OutputNanoPerTok
+	newStreamOut := estOutTokens * res.rate.OutputNanoPerTok
+	extraNeeded := newStreamOut - res.reservedOut
+	if extraNeeded < 0 {
+		extraNeeded = 0
+	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	projected := l.spentNano + l.reservedNano + estOutNano
+	if extraNeeded > res.streamOutNano {
+		delta := extraNeeded - res.streamOutNano
+		l.reservedNano += delta
+		res.streamOutNano = extraNeeded
+	}
+	projected := l.spentNano + l.reservedNano
 	if projected > l.capNano {
 		l.tripped = true
 		l.tripReason = fmt.Sprintf("mid-stream spend cap reached (projected=$%.4f > cap=$%.4f)",
@@ -322,9 +341,10 @@ func (l *Limiter) Release(res Reservation) {
 	if l == nil || !res.active {
 		return
 	}
+	totalRes := res.estInNano + res.reservedOut + res.streamOutNano
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.reservedNano -= res.estInNano
+	l.reservedNano -= totalRes
 	if l.reservedNano < 0 {
 		l.reservedNano = 0
 	}
@@ -349,10 +369,11 @@ func (l *Limiter) Commit(res Reservation, respBody []byte) {
 		cachedTok = inTok
 	}
 	actualNano := nonCachedIn*res.rate.InputNanoPerTok + cachedTok*res.rate.CachedNanoPerTok + outTok*res.rate.OutputNanoPerTok
+	totalRes := res.estInNano + res.reservedOut + res.streamOutNano
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.reservedNano -= res.estInNano
+	l.reservedNano -= totalRes
 	if l.reservedNano < 0 {
 		l.reservedNano = 0
 	}
@@ -382,20 +403,41 @@ func (l *Limiter) warnLocked(format string, args ...any) {
 }
 
 func ExtractModelFromRequest(reqBody []byte) string {
-	trimmed := bytes.TrimSpace(reqBody)
-	if len(trimmed) == 0 || len(trimmed) > 512*1024 || trimmed[0] != '{' {
-		return ""
-	}
-	var obj struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		return ""
-	}
-	return obj.Model
+	m, _ := ExtractRequestMeta(reqBody)
+	return m
 }
 
-// ExtractUsageFromBody extracts token counts from OpenAI or Anthropic JSON or SSE payloads.
+func ExtractRequestMeta(reqBody []byte) (model string, maxOutputTokens int64) {
+	trimmed := bytes.TrimSpace(reqBody)
+	if len(trimmed) == 0 || len(trimmed) > 512*1024 || trimmed[0] != '{' {
+		return "", 0
+	}
+	var obj struct {
+		Model               string `json:"model"`
+		MaxTokens           int64  `json:"max_tokens"`
+		MaxCompletionTokens int64  `json:"max_completion_tokens"`
+		MaxOutputTokens     int64  `json:"max_output_tokens"`
+		GenerationConfig    *struct {
+			MaxOutputTokens int64 `json:"maxOutputTokens"`
+		} `json:"generationConfig"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return "", 0
+	}
+	maxOut := obj.MaxTokens
+	if obj.MaxCompletionTokens > maxOut {
+		maxOut = obj.MaxCompletionTokens
+	}
+	if obj.MaxOutputTokens > maxOut {
+		maxOut = obj.MaxOutputTokens
+	}
+	if obj.GenerationConfig != nil && obj.GenerationConfig.MaxOutputTokens > maxOut {
+		maxOut = obj.GenerationConfig.MaxOutputTokens
+	}
+	return obj.Model, maxOut
+}
+
+// ExtractUsageFromBody extracts token counts from OpenAI, Anthropic, or Gemini JSON/SSE payloads.
 func ExtractUsageFromBody(body []byte) (inTok, outTok, cachedTok int64, ok bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
@@ -453,6 +495,12 @@ func parseUsageJSON(raw []byte) (inTok, outTok, cachedTok int64, ok bool) {
 				CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
 			} `json:"usage"`
 		} `json:"message"`
+		UsageMetadata *struct {
+			PromptTokenCount        int64 `json:"promptTokenCount"`
+			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+		} `json:"usageMetadata"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return 0, 0, 0, false
@@ -483,6 +531,13 @@ func parseUsageJSON(raw []byte) (inTok, outTok, cachedTok int64, ok bool) {
 		in := u.InputTokens + u.CacheReadInputTokens
 		if in > 0 || u.OutputTokens > 0 {
 			return in, u.OutputTokens, u.CacheReadInputTokens, true
+		}
+	}
+	if doc.UsageMetadata != nil {
+		g := doc.UsageMetadata
+		out := g.CandidatesTokenCount + g.ThoughtsTokenCount
+		if g.PromptTokenCount > 0 || out > 0 {
+			return g.PromptTokenCount, out, g.CachedContentTokenCount, true
 		}
 	}
 	return 0, 0, 0, false

@@ -52,6 +52,18 @@ func TestPricingAndUsageExtraction(t *testing.T) {
 	if !ok || in != 200 || out != 80 {
 		t.Fatalf("Anthropic SSE usage mismatch: in=%d out=%d ok=%v", in, out, ok)
 	}
+
+	// Gemini JSON + SSE usageMetadata (including thoughtsTokenCount & cachedContentTokenCount).
+	gemJSON := []byte(`{"candidates":[],"usageMetadata":{"promptTokenCount":300,"candidatesTokenCount":70,"thoughtsTokenCount":30,"cachedContentTokenCount":50}}`)
+	in, out, cached, ok = ExtractUsageFromBody(gemJSON)
+	if !ok || in != 300 || out != 100 || cached != 50 {
+		t.Fatalf("Gemini JSON usageMetadata mismatch: in=%d out=%d cached=%d ok=%v", in, out, cached, ok)
+	}
+	gemSSE := []byte("data: {\"usageMetadata\":{\"promptTokenCount\":120,\"candidatesTokenCount\":40}}\n\n")
+	in, out, _, ok = ExtractUsageFromBody(gemSSE)
+	if !ok || in != 120 || out != 40 {
+		t.Fatalf("Gemini SSE usageMetadata mismatch: in=%d out=%d ok=%v", in, out, ok)
+	}
 }
 
 func TestLimiter_SpendCapWarnFallbackAndMidStream(t *testing.T) {
@@ -94,14 +106,59 @@ func TestLimiter_SpendCapWarnFallbackAndMidStream(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckRequest 2 failed: %v", err)
 	}
-	if !lim.CheckStreamDelta(res2, 2000) {
+	if !lim.CheckStreamDelta(&res2, 2000) {
 		t.Fatalf("expected CheckStreamDelta to trip mid-stream")
+	}
+	lim.Release(res2)
+	if st := lim.Status(); st.ReservedNano != 0 {
+		t.Fatalf("expected ReservedNano=0 after Release, got %d", st.ReservedNano)
 	}
 
 	// Subsequent request must be blocked immediately.
 	if _, err := lim.CheckRequest(req); !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("expected ErrBudgetExceeded, got %v", err)
 	}
+}
+
+func TestLimiter_ConcurrentSSEReservationAndMaxTokens(t *testing.T) {
+	// 1. Concurrent SSE streams must share accumulated output reserve.
+	// Cap = $0.01; gpt-5.4 output = 15,000 nano/tok -> 400 bytes = 100 tok = $0.0015; 2000 bytes = $0.0075.
+	lim := NewLimiter(Config{CapUSD: 0.01})
+	req := []byte(`{"model":"gpt-5.4","stream":true}`)
+	resA, err := lim.CheckRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resB, err := lim.CheckRequest(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stream A streams 1600 bytes ($0.0060) -> fits alone.
+	if lim.CheckStreamDelta(&resA, 1600) {
+		t.Fatalf("stream A alone should fit")
+	}
+	// Stream B streams 1600 bytes ($0.0060) -> combined $0.0120 > $0.01 -> MUST trip!
+	if !lim.CheckStreamDelta(&resB, 1600) {
+		t.Fatalf("expected combined concurrent SSE streams to trip cap")
+	}
+	lim.Commit(resA, []byte(`{"usage":{"prompt_tokens":10,"completion_tokens":400}}`))
+	lim.Commit(resB, []byte(`{"usage":{"prompt_tokens":10,"completion_tokens":400}}`))
+	if st := lim.Status(); st.ReservedNano != 0 {
+		t.Fatalf("expected ReservedNano=0 after Commit, got %d", st.ReservedNano)
+	}
+
+	// 2. Concurrent requests specifying max_tokens reserve worst-case output pre-flight.
+	lim2 := NewLimiter(Config{CapUSD: 0.01})
+	maxTokReq := []byte(`{"model":"gpt-5.4","max_tokens":400}`) // 400 * $15/1M = $0.0060 worst case
+	r1, err := lim2.CheckRequest(maxTokReq)
+	if err != nil {
+		t.Fatalf("first max_tokens request should fit: %v", err)
+	}
+	// Second parallel request would project $0.0120 > $0.01 -> blocked pre-flight!
+	if _, err := lim2.CheckRequest(maxTokReq); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected second parallel max_tokens request to be blocked pre-flight, got %v", err)
+	}
+	lim2.Release(r1)
 }
 
 func TestLimiter_MaxCallsAndConcurrency(t *testing.T) {
@@ -137,7 +194,7 @@ func TestLimiter_MaxCallsAndConcurrency(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
-	if st := lim2.Status(); st.Calls != 200 || st.SpentNano <= 0 {
+	if st := lim2.Status(); st.Calls != 200 || st.SpentNano <= 0 || st.ReservedNano != 0 {
 		t.Fatalf("unexpected concurrent status: %+v", st)
 	}
 }
