@@ -60,6 +60,51 @@ func newTestPipeline(t *testing.T, fwMode firewall.Mode, redact bool) (*Pipeline
 	return p, w, &warnBuf, path
 }
 
+func TestPipeline_MaxCallsCountsOnlyRequestsNotResponsesOrStderr(t *testing.T) {
+	p := &Pipeline{
+		Causality: causality.NewTracker(),
+		Budget:    budget.NewLimiter(budget.Config{MaxCalls: 2}),
+	}
+
+	// Request 1 + Response 1 + Stderr + Notification must only consume 1 call.
+	r1, err := p.ProcessFrame(cassette.SourceStdin, cassette.OpJSONLMsg, 0, detector.FormatJSONL, nil, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`), nil)
+	if err != nil || r1.Blocked {
+		t.Fatalf("req 1 blocked unexpectedly: %+v err=%v", r1, err)
+	}
+	resp1, err := p.ProcessFrame(cassette.SourceStdout, cassette.OpJSONLMsg, 0, detector.FormatJSONL, nil, []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`), nil)
+	if err != nil || resp1.Blocked {
+		t.Fatalf("resp 1 should not count/block: %+v err=%v", resp1, err)
+	}
+	log1, err := p.ProcessFrame(cassette.SourceStderr, cassette.OpIOChunk, 0, detector.FormatStdioText, nil, []byte("server ready\n"), nil)
+	if err != nil || log1.Blocked {
+		t.Fatalf("stderr should not count/block: %+v err=%v", log1, err)
+	}
+	notif, err := p.ProcessFrame(cassette.SourceStdin, cassette.OpJSONLMsg, 0, detector.FormatJSONL, nil, []byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`), nil)
+	if err != nil || notif.Blocked {
+		t.Fatalf("notification should not count/block: %+v err=%v", notif, err)
+	}
+
+	// Request 2 + Response 2 -> consumes 2nd call.
+	r2, err := p.ProcessFrame(cassette.SourceStdin, cassette.OpJSONLMsg, 0, detector.FormatJSONL, nil, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call"}`), nil)
+	if err != nil || r2.Blocked {
+		t.Fatalf("req 2 blocked unexpectedly: %+v err=%v", r2, err)
+	}
+	resp2, err := p.ProcessFrame(cassette.SourceStdout, cassette.OpJSONLMsg, 0, detector.FormatJSONL, nil, []byte(`{"jsonrpc":"2.0","id":2,"result":{"ok":true}}`), nil)
+	if err != nil || resp2.Blocked {
+		t.Fatalf("resp 2 should not count/block: %+v err=%v", resp2, err)
+	}
+
+	if st := p.Budget.Status(); st.Calls != 2 {
+		t.Fatalf("expected exactly 2 counted calls, got %d", st.Calls)
+	}
+
+	// Request 3 must be blocked.
+	r3, err := p.ProcessFrame(cassette.SourceStdin, cassette.OpJSONLMsg, 0, detector.FormatJSONL, nil, []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call"}`), nil)
+	if err != nil || !r3.Blocked {
+		t.Fatalf("req 3 expected Blocked=true, got %+v err=%v", r3, err)
+	}
+}
+
 func TestRunExec_RecordsStdioAndNoise(t *testing.T) {
 	p, w, _, path := newTestPipeline(t, firewall.ModeWarn, false)
 	exe, err := os.Executable()
@@ -341,7 +386,7 @@ func TestHTTPProxy_BudgetSpendCapAndMidStreamSSEKill(t *testing.T) {
 		t.Fatalf("blocked call #2 must not hit upstream, hits=%d", upstreamHits)
 	}
 
-	// Part B: Mid-stream SSE kill + stream_options.include_usage injection.
+	// Part B: Mid-stream SSE kill + stream_options.include_usage injection + X-Tapwall-Spent-Before-USD header.
 	p2 := &Pipeline{
 		Budget: budget.NewLimiter(budget.Config{CapUSD: 0.002}),
 	}
@@ -359,6 +404,9 @@ func TestHTTPProxy_BudgetSpendCapAndMidStreamSSEKill(t *testing.T) {
 	_ = sseResp.Body.Close()
 	if !sawIncludeUsage {
 		t.Fatalf("expected proxy to inject stream_options.include_usage")
+	}
+	if sseResp.Header.Get("X-Tapwall-Spent-Before-USD") == "" || sseResp.Header.Get("X-Tapwall-Spent-USD") != "" {
+		t.Fatalf("expected X-Tapwall-Spent-Before-USD on SSE, got headers=%v", sseResp.Header)
 	}
 	if !strings.Contains(string(sseBody), "tapwall_error") {
 		t.Fatalf("expected mid-stream tapwall_error abort, got %q", sseBody)

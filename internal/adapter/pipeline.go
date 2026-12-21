@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,7 +62,8 @@ func (p *Pipeline) ProcessFrame(source, op uint16, explicitParent uint64, format
 	}
 
 	if p.Budget != nil && p.Budget.MaxCalls() > 0 && !isNoise &&
-		source != cassette.SourceHTTPClient && source != cassette.SourceHTTPUpstream {
+		source != cassette.SourceHTTPClient && source != cassette.SourceHTTPUpstream &&
+		shouldCountNonHTTPCall(source, op, payload) {
 		if err := p.Budget.CheckNonHTTPCall(); err != nil {
 			dec.Action = firewall.ActionBlock
 			dec.Flags |= cassette.FlagFWBlock
@@ -73,6 +75,26 @@ func (p *Pipeline) ProcessFrame(source, op uint16, explicitParent uint64, format
 	}
 
 	return p.recordWithDecision(source, op, parentID, isNoise, format, meta, payload, dec)
+}
+
+// shouldCountNonHTTPCall ensures --max-calls counts only requests/invocations, never responses, notifications, or stderr.
+func shouldCountNonHTTPCall(source, op uint16, payload []byte) bool {
+	if source == cassette.SourceStderr || op == cassette.OpFWAlert {
+		return false
+	}
+	if op == cassette.OpJSONLMsg {
+		trimmed := bytes.TrimSpace(payload)
+		if len(trimmed) > 0 && len(trimmed) <= 256*1024 && trimmed[0] == '{' {
+			var msg struct {
+				Method string `json:"method"`
+				ID     any    `json:"id"`
+			}
+			if err := json.Unmarshal(trimmed, &msg); err == nil {
+				return msg.Method != "" && msg.ID != nil
+			}
+		}
+	}
+	return source == cassette.SourceStdin || source == cassette.SourceRawPipe
 }
 
 // RecordDecision writes an already-evaluated event and emits its firewall alerts.

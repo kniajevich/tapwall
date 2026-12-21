@@ -10,29 +10,33 @@ import (
 )
 
 func TestPricingAndUsageExtraction(t *testing.T) {
-	rAstra := LookupRate("gpt-6.3-astra", 0, 0)
-	if rAstra.InputNanoPerTok != 8000 || rAstra.OutputNanoPerTok != 40000 {
-		t.Fatalf("unexpected gpt-6.3-astra rate: %+v", rAstra)
+	rAstra, fb := LookupRate("gpt-6.3-astra", 0, 0)
+	if fb || rAstra.InputNanoPerTok != 8000 || rAstra.OutputNanoPerTok != 40000 {
+		t.Fatalf("unexpected gpt-6.3-astra rate: %+v fb=%v", rAstra, fb)
 	}
-	rLuna := LookupRate("gpt-6-luna", 0, 0)
-	if rLuna.InputNanoPerTok != 100 || rLuna.OutputNanoPerTok != 500 {
-		t.Fatalf("unexpected gpt-6-luna rate: %+v", rLuna)
+	rLuna, fb := LookupRate("gpt-6-luna", 0, 0)
+	if fb || rLuna.InputNanoPerTok != 100 || rLuna.OutputNanoPerTok != 500 {
+		t.Fatalf("unexpected gpt-6-luna rate: %+v fb=%v", rLuna, fb)
 	}
-	rMythos := LookupRate("claude-mythos-5-2", 0, 0)
-	if rMythos.InputNanoPerTok != 8000 || rMythos.OutputNanoPerTok != 40000 || rMythos.CachedNanoPerTok != 200 {
-		t.Fatalf("unexpected claude-mythos-5-2 rate: %+v", rMythos)
+	rMythos, fb := LookupRate("claude-mythos-5-2", 0, 0)
+	if fb || rMythos.InputNanoPerTok != 8000 || rMythos.OutputNanoPerTok != 40000 || rMythos.CachedNanoPerTok != 200 {
+		t.Fatalf("unexpected claude-mythos-5-2 rate: %+v fb=%v", rMythos, fb)
 	}
-	rGem := LookupRate("gemini-4-carbon", 0, 0)
-	if rGem.InputNanoPerTok != 4000 || rGem.OutputNanoPerTok != 20000 {
-		t.Fatalf("unexpected gemini-4-carbon rate: %+v", rGem)
+	rGem, fb := LookupRate("gemini-4-carbon", 0, 0)
+	if fb || rGem.InputNanoPerTok != 4000 || rGem.OutputNanoPerTok != 20000 {
+		t.Fatalf("unexpected gemini-4-carbon rate: %+v fb=%v", rGem, fb)
 	}
-	rc := LookupRate("claude-sonnet-5-5-20260928", 0, 0)
-	if rc.InputNanoPerTok != 2000 || rc.OutputNanoPerTok != 10000 {
-		t.Fatalf("unexpected claude-sonnet-5-5 rate: %+v", rc)
+	rc, fb := LookupRate("claude-sonnet-5-5-20260928", 0, 0)
+	if fb || rc.InputNanoPerTok != 2000 || rc.OutputNanoPerTok != 10000 {
+		t.Fatalf("unexpected claude-sonnet-5-5 rate: %+v fb=%v", rc, fb)
 	}
-	rCustom := LookupRate("local-llama", 0.5, 1.5)
-	if rCustom.InputNanoPerTok != 500 || rCustom.OutputNanoPerTok != 1500 {
-		t.Fatalf("unexpected custom rate: %+v", rCustom)
+	rCustom, fb := LookupRate("local-llama", 0.5, 1.5)
+	if fb || rCustom.InputNanoPerTok != 500 || rCustom.OutputNanoPerTok != 1500 {
+		t.Fatalf("unexpected custom rate: %+v fb=%v", rCustom, fb)
+	}
+	_, fbUnknown := LookupRate("brand-new-model-2099", 0, 0)
+	if !fbUnknown {
+		t.Fatalf("expected fallback=true for unknown model")
 	}
 
 	// OpenAI SSE usage.
@@ -50,10 +54,29 @@ func TestPricingAndUsageExtraction(t *testing.T) {
 	}
 }
 
-func TestLimiter_SpendCapWarnTripAndMidStream(t *testing.T) {
+func TestLimiter_SpendCapWarnFallbackAndMidStream(t *testing.T) {
 	var warnBuf bytes.Buffer
 	// Cap = $0.01 (10_000_000 nanoUSD).
 	lim := NewLimiter(Config{CapUSD: 0.01, WarnOut: &warnBuf})
+
+	// Unknown model warns once and records in FallbackModels.
+	unkReq := []byte(`{"model":"mystery-v9","messages":[{"role":"user","content":"hi"}]}`)
+	rUnk1, err := lim.CheckRequest(unkReq)
+	if err != nil {
+		t.Fatalf("unknown CheckRequest 1: %v", err)
+	}
+	lim.Release(rUnk1)
+	rUnk2, err := lim.CheckRequest(unkReq)
+	if err != nil {
+		t.Fatalf("unknown CheckRequest 2: %v", err)
+	}
+	lim.Release(rUnk2)
+	if strings.Count(warnBuf.String(), "unknown model") != 1 {
+		t.Fatalf("expected exactly 1 fallback warning, got: %q", warnBuf.String())
+	}
+	if st := lim.Status(); len(st.FallbackModels) != 1 || st.FallbackModels[0] != "mystery-v9" {
+		t.Fatalf("unexpected FallbackModels: %+v", st.FallbackModels)
+	}
 
 	req := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`)
 	res, err := lim.CheckRequest(req)

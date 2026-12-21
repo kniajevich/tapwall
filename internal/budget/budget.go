@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -22,10 +23,16 @@ type ModelRate struct {
 	CachedNanoPerTok int64
 }
 
-// Built-in December 2026 pricing registry ($ per 1M tokens -> 1 USD/1M = 1,000 nanoUSD/token).
-// Ordered from most specific prefix to least specific.
+// Built-in pricing registry (1 USD per 1M tokens = 1,000 nanoUSD/token).
+// Snapshot date: December 2026.
+// Sources:
+//   - OpenAI: https://openai.com/api/pricing
+//   - Anthropic: https://www.anthropic.com/pricing
+//   - Google Gemini: https://ai.google.dev/gemini-api/docs/pricing
+//   - DeepSeek: https://api-docs.deepseek.com/quick_start/pricing
+// Ordered from most specific substring to least specific.
 var builtinRates = []ModelRate{
-	// OpenAI GPT-6 / GPT-5 / o-series
+	// OpenAI GPT-6 / GPT-5 / GPT-4.x / o-series
 	{Name: "gpt-6.3-astra", InputNanoPerTok: 8000, OutputNanoPerTok: 40000, CachedNanoPerTok: 400},
 	{Name: "gpt-6.2-astra", InputNanoPerTok: 8000, OutputNanoPerTok: 40000, CachedNanoPerTok: 400},
 	{Name: "gpt-6-astra", InputNanoPerTok: 10000, OutputNanoPerTok: 50000, CachedNanoPerTok: 1000},
@@ -94,7 +101,8 @@ var defaultFallbackRate = ModelRate{
 	CachedNanoPerTok: 250,
 }
 
-func LookupRate(model string, overrideInUSD, overrideOutUSD float64) ModelRate {
+// LookupRate resolves token pricing for model and reports whether a generic fallback rate was used.
+func LookupRate(model string, overrideInUSD, overrideOutUSD float64) (ModelRate, bool) {
 	if overrideInUSD > 0 || overrideOutUSD > 0 {
 		inNano := int64(overrideInUSD * 1000)
 		outNano := int64(overrideOutUSD * 1000)
@@ -109,17 +117,17 @@ func LookupRate(model string, overrideInUSD, overrideOutUSD float64) ModelRate {
 			InputNanoPerTok:  inNano,
 			OutputNanoPerTok: outNano,
 			CachedNanoPerTok: inNano / 10,
-		}
+		}, false
 	}
 	m := strings.ToLower(strings.TrimSpace(model))
 	if m != "" {
 		for _, r := range builtinRates {
 			if strings.Contains(m, r.Name) {
-				return r
+				return r, false
 			}
 		}
 	}
-	return defaultFallbackRate
+	return defaultFallbackRate, true
 }
 
 type Config struct {
@@ -131,12 +139,13 @@ type Config struct {
 }
 
 type Status struct {
-	Calls      uint64
-	SpentNano  int64
-	CapNano    int64
-	MaxCalls   uint64
-	Tripped    bool
-	TripReason string
+	Calls          uint64
+	SpentNano      int64
+	CapNano        int64
+	MaxCalls       uint64
+	Tripped        bool
+	TripReason     string
+	FallbackModels []string
 }
 
 func (s Status) SpentUSD() float64 {
@@ -165,6 +174,7 @@ type Limiter struct {
 	warned80     bool
 	tripped      bool
 	tripReason   string
+	fallbackSeen map[string]struct{}
 }
 
 func NewLimiter(cfg Config) *Limiter {
@@ -173,8 +183,9 @@ func NewLimiter(cfg Config) *Limiter {
 		capNano = int64(cfg.CapUSD * float64(NanoPerDollar))
 	}
 	return &Limiter{
-		cfg:     cfg,
-		capNano: capNano,
+		cfg:          cfg,
+		capNano:      capNano,
+		fallbackSeen: make(map[string]struct{}),
 	}
 }
 
@@ -192,13 +203,19 @@ func (l *Limiter) MaxCalls() uint64 {
 func (l *Limiter) Status() Status {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	var fb []string
+	for k := range l.fallbackSeen {
+		fb = append(fb, k)
+	}
+	sort.Strings(fb)
 	return Status{
-		Calls:      l.calls,
-		SpentNano:  l.spentNano,
-		CapNano:    l.capNano,
-		MaxCalls:   l.cfg.MaxCalls,
-		Tripped:    l.tripped,
-		TripReason: l.tripReason,
+		Calls:          l.calls,
+		SpentNano:      l.spentNano,
+		CapNano:        l.capNano,
+		MaxCalls:       l.cfg.MaxCalls,
+		Tripped:        l.tripped,
+		TripReason:     l.tripReason,
+		FallbackModels: fb,
 	}
 }
 
@@ -225,7 +242,7 @@ func (l *Limiter) CheckRequest(reqBody []byte) (Reservation, error) {
 		return Reservation{}, nil
 	}
 	model := ExtractModelFromRequest(reqBody)
-	rate := LookupRate(model, l.cfg.PriceInUSD, l.cfg.PriceOutUSD)
+	rate, isFallback := LookupRate(model, l.cfg.PriceInUSD, l.cfg.PriceOutUSD)
 	estInTokens := int64(len(reqBody)) / 4
 	if len(reqBody) > 0 && estInTokens < 1 {
 		estInTokens = 1
@@ -234,6 +251,17 @@ func (l *Limiter) CheckRequest(reqBody []byte) (Reservation, error) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	if isFallback {
+		label := strings.TrimSpace(model)
+		if label == "" {
+			label = "<unspecified>"
+		}
+		if _, seen := l.fallbackSeen[label]; !seen {
+			l.fallbackSeen[label] = struct{}{}
+			l.warnLocked("[tapwall:BUDGET] WARN: unknown model %q, using fallback rate ($2.50/$10.00 per 1M); pass --price-in/--price-out for exact metering\n", label)
+		}
+	}
 
 	if l.tripped {
 		return Reservation{}, fmt.Errorf("%w: %s", ErrBudgetExceeded, l.tripReason)

@@ -3,7 +3,7 @@
 **Adaptive zero-config LLM spend-cap & replay firewall** — a single static binary with **no Docker, no databases, no mandatory SDKs, and zero external Go dependencies**.
 
 Wrap any AI agent, **MCP (`stdio` JSON-RPC) server**, CLI process, or HTTP/JSONL API stream to:
-1. **Hard-cap LLM spend (`--cap 5.00`)**: exact integer token metering for 2026 OpenAI, Anthropic, Gemini & DeepSeek models, `402` pre-flight cutoff, and **mid-stream SSE abort** before your API bill blows up.
+1. **Guard LLM spend (`--cap 5.00`)**: integer token metering for December 2026 OpenAI (`GPT-6 Astra/Sol/Terra/Luna`, `GPT-5.x`, `GPT-4.1`), Anthropic (`Claude Fable/Mythos/Opus/Sonnet/Haiku`), Gemini `4/3.x`, and DeepSeek models, `402` pre-flight cutoff, and **mid-stream SSE abort**.
 2. **Audit live** with 4 zero-config heuristic rules (`FW_LOOP`, `FW_SECRET`, `FW_DRIFT`, `FW_DANGER`).
 3. **Record** into a crash-safe, single-file `.twc` cassette (CRC32C Castagnoli, O(1) seq seek, O(log N) time seek).
 4. **Replay** byte-exact (`strict`) or offline-mocked (`mock` for both HTTP APIs and **MCP/JSON-RPC stdio servers**), and **diff** runs via linear-space Hirschberg LCS alignment.
@@ -20,18 +20,19 @@ Or download a prebuilt static binary (`linux`, `darwin`, `android-arm64`) from [
 
 ---
 
-## 1-Command Spend-Cap Kill-Switch (`tapwall guard`)
+## 1-Command Spend-Cap Guard (`tapwall guard`)
 
-Put a hard `$5.00` kill-switch + loop detector + secret redactor in front of any OpenAI/Anthropic agent with zero code changes:
+Put a `$5.00` spend cap + loop detector + secret redactor in front of any OpenAI/Anthropic agent with zero code changes:
 
 ```bash
 tapwall guard --cap 5.00 --max-calls 100 --listen 127.0.0.1:8787 --upstream https://api.openai.com \
   -- env OPENAI_BASE_URL=http://127.0.0.1:8787/v1 python3 agent.py
 ```
 
-- Warns at **80%** of cap and cuts off with **`402 Payment Required`** (no SDK retry loops) at **100%**.
+- Warns at **80%** of cap and blocks subsequent requests with **`402 Payment Required`** (avoiding SDK `429` retry loops) once cumulative spend hits `--cap`.
 - Auto-injects `stream_options.include_usage=true` on `/chat/completions` and aborts runaway SSE streams mid-flight.
-- Exposes `X-Tapwall-Spent-USD` and `X-Tapwall-Cap-USD` headers on every response.
+- Warns explicitly if an unknown model falls back to default pricing (`$2.50/$10.00` per 1M); pass `--price-in` / `--price-out` for custom/local models.
+- Exposes `X-Tapwall-Spent-USD` on completed responses (`X-Tapwall-Spent-Before-USD` on SSE streams) and `X-Tapwall-Cap-USD`.
 - Writes no cassette files on disk unless `-o trace.twc` is passed.
 
 ---
@@ -101,7 +102,7 @@ tapwall repair crashed.twc
 
 | Rule | Trigger | `warn` | `block` |
 |---|---|---|---|
-| `FW_BUDGET` | `--cap` USD spend limit or `--max-calls` reached | Alerts at 80% / 100% | HTTP `402` pre-flight / mid-stream SSE abort |
+| `FW_BUDGET` | `--cap` USD spend limit or `--max-calls` (counts requests only) reached | Alerts at 80% / 100% | HTTP `402` pre-flight / mid-stream SSE abort |
 | `FW_LOOP` | `>=5` identical normalized calls in 10s or `>=3` error-retry cycles | Logs alert + `FW_ALERT` | HTTP `429` / terminates child |
 | `FW_SECRET` | API keys (`sk-...`, `AKIA...`, `ghp_...`, JWTs, PEMs) + Shannon entropy (`H > 4.5`) | Flags + masks if `--redact` | HTTP `403` / aborts SSE or pipe before egress |
 | `FW_DRIFT` | Payload `>10x` EMA (`>1MB`) or JSON key Jaccard similarity `<0.30` | Logs drift warning | HTTP `502` / halts stream |
@@ -112,9 +113,18 @@ tapwall repair crashed.twc
 ## Security Model & Limitations
 
 - **Local dev/test guardrail:** `tapwall` uses deterministic heuristics, regex/entropy checks, and local token metering to catch accidental leaks, runaway loops, and runaway API bills. It is **not** an OS sandbox, chroot, or standalone perimeter security boundary.
+- **Spend cap accuracy:** Token usage is metered from provider response `usage` fields (non-streaming) or byte-estimated mid-stream (SSE). An already-in-flight non-streaming completion can overshoot `--cap` by at most one response before the pre-flight check blocks subsequent calls; unknown models fall back to `$2.50/$10.00` per 1M tokens with an explicit stderr warning unless `--price-in`/`--price-out` are set.
 - **Loopback proxy by default:** Keep `--listen` bound to loopback (`127.0.0.1:8787`). Do **not** expose the proxy directly to untrusted networks without external authentication and TLS termination.
 - **HTTP body limit:** Proxy requests and responses are bounded at `16 MiB` (oversized payloads fail explicitly with `413` / `502` rather than truncating silently).
 - **No TLS MITM:** HTTP capture operates as a local HTTP reverse proxy (`BASE_URL` / `TAPWALL_PROXY_URL`) rather than installing a root CA certificate.
+
+---
+
+## Single-File `.twc` Cassette Format
+
+- **64B File Header**: `TWC1` magic, version, flags (`SEALED`, `HAS_REDACTED`), `IndexOffset`, `RecordCount`, `CRC32C`.
+- **88B+ Aligned Record Frames**: `TWRE` magic, `Seq`, `TsMonoNs`, `EventID`, `ParentID`, `Source`, `Op`, `SHA-256(Payload)`, `CRC32C`, compact JSON `Meta`, raw `Payload`, 8-byte zero padding.
+- **Trailing Index + 32B Footer (`TWIX` / `TWFE`)**: O(1) lookup by `Seq`, O(log N) binary search by `TsMonoNs`, and linear forward recovery if unsealed.
 
 ---
 

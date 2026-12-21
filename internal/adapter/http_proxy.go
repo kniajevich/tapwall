@@ -233,17 +233,21 @@ func (ps *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyProxyHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Length")
 	w.Header().Del("Content-Encoding")
-	ps.setBudgetHeaders(w.Header())
+	ps.setBudgetHeaders(w.Header(), false)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
 }
 
-func (ps *ProxyServer) setBudgetHeaders(h http.Header) {
+func (ps *ProxyServer) setBudgetHeaders(h http.Header, preStream bool) {
 	if ps.pipeline == nil || ps.pipeline.Budget == nil {
 		return
 	}
 	st := ps.pipeline.Budget.Status()
-	h.Set("X-Tapwall-Spent-USD", fmt.Sprintf("%.6f", st.SpentUSD()))
+	if preStream {
+		h.Set("X-Tapwall-Spent-Before-USD", fmt.Sprintf("%.6f", st.SpentUSD()))
+	} else {
+		h.Set("X-Tapwall-Spent-USD", fmt.Sprintf("%.6f", st.SpentUSD()))
+	}
 	if st.CapNano > 0 {
 		h.Set("X-Tapwall-Cap-USD", fmt.Sprintf("%.6f", st.CapUSD()))
 	}
@@ -255,7 +259,7 @@ func (ps *ProxyServer) writeAndRecordErrorResp(w http.ResponseWriter, status int
 	rawResp := formatRawResponse(status, errHdr, errBody)
 	_, _ = ps.pipeline.ProcessFrame(cassette.SourceHTTPUpstream, cassette.OpHTTPResp, reqEventID, detector.FormatHTTP, respMeta, rawResp, nil)
 	w.Header().Set("Content-Type", "application/json")
-	ps.setBudgetHeaders(w.Header())
+	ps.setBudgetHeaders(w.Header(), false)
 	w.WriteHeader(status)
 	_, _ = w.Write(errBody)
 }
@@ -270,7 +274,7 @@ func (ps *ProxyServer) handleSSE(w http.ResponseWriter, resp *http.Response, req
 		copyProxyHeaders(w.Header(), resp.Header)
 		w.Header().Del("Content-Length")
 		w.Header().Del("Content-Encoding")
-		ps.setBudgetHeaders(w.Header())
+		ps.setBudgetHeaders(w.Header(), true)
 		w.WriteHeader(resp.StatusCode)
 		headersSent = true
 	}
